@@ -1,0 +1,48 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.env
+.env.*
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# local tests / demos / examples — never commit
+_anim_test/
+**/examples/
+**/samples/
+**/demo/
+**/demos/
+*_test/
+*_test.*
+test_output*
+*_output.mp4
+*_output.srt
+
+# conversion artifacts
+*_work/
+.*_ppt2video_work/
+slides/
+audio/
+clips/
+animated/
+
+# generated media (use your own files locally)
+*.mp4
+*.mp3
+*.wav
+*.pptx
+*.pdf
+*.png
+*.jpg
+*.jpeg
+
+# PowerPoint / OS
+~$*
+.DS_Store
+Thumbs.db
