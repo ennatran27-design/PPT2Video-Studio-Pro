@@ -1,5 +1,7 @@
 # Core dependencies (see pyproject.toml for optional [windows])
 python-pptx>=1.0.0
+customtkinter>=5.2.0
+vieneu
 edge-tts>=6.1.0
 Pillow>=10.0.0
 pdf2image>=1.17.0

@@ -24,6 +24,8 @@ classifiers = [
 ]
 dependencies = [
   "python-pptx>=1.0.0",
+  "customtkinter>=5.2.0",
+  "vieneu",
   "edge-tts>=6.1.0",
   "Pillow>=10.0.0",
   "pdf2image>=1.17.0",
@@ -34,6 +36,7 @@ windows = ["pywin32>=306"]
 
 [project.scripts]
 ppt2video = "ppt2video.__main__:cli"
+ppt2video-gui = "ppt2video.gui:launch_gui"
 
 [project.urls]
 Homepage = "https://github.com/qinsz01/ppt2video"

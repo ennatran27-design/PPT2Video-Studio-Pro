@@ -12,6 +12,8 @@ from pathlib import Path
 
 
 def _run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
+    if sys.platform == "win32":
+        kwargs.setdefault("creationflags", 0x08000000)
     proc = subprocess.run(cmd, check=True, capture_output=True, **kwargs)
     return proc
 
@@ -38,23 +40,57 @@ def _find_soffice() -> str | None:
 
 
 def export_slides_win32com(pptx_path: Path, out_dir: Path) -> list[Path]:
+    import pythoncom  # type: ignore[import-untyped]
     import win32com.client  # type: ignore[import-untyped]
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    app = win32com.client.Dispatch("PowerPoint.Application")
-    app.Visible = 1
+    pythoncom.CoInitialize()
+    app = None
+    pres = None
+    had_open = False
     paths: list[Path] = []
     try:
-        pres = app.Presentations.Open(str(pptx_path.resolve()), WithWindow=False)
+        app = win32com.client.Dispatch("PowerPoint.Application")
         try:
-            for i in range(1, pres.Slides.Count + 1):
-                png = out_dir / f"slide_{i:03d}.png"
-                pres.Slides(i).Export(str(png.resolve()), "PNG")
-                paths.append(png)
-        finally:
-            pres.Close()
+            had_open = app.Presentations.Count > 0
+        except Exception:
+            had_open = False
+        try:
+            pres = app.Presentations.Open(
+                str(pptx_path.resolve()),
+                ReadOnly=True,
+                Untitled=False,
+                WithWindow=False,
+            )
+        except Exception:
+            app.Visible = 1
+            pres = app.Presentations.Open(
+                str(pptx_path.resolve()),
+                ReadOnly=True,
+                Untitled=False,
+                WithWindow=True,
+            )
+        sw = float(getattr(pres.PageSetup, "SlideWidth", 960) or 960)
+        sh = float(getattr(pres.PageSetup, "SlideHeight", 540) or 540)
+        export_w = 1920
+        export_h = max(2, int(round(export_w * sh / sw)))
+        for i in range(1, pres.Slides.Count + 1):
+            png = out_dir / f"slide_{i:03d}.png"
+            pres.Slides(i).Export(str(png.resolve()), "PNG", export_w, export_h)
+            paths.append(png)
     finally:
-        app.Quit()
+        if pres is not None:
+            try:
+                pres.Close()
+            except Exception:
+                pass
+        if app is not None and not had_open:
+            try:
+                if app.Presentations.Count == 0:
+                    app.Quit()
+            except Exception:
+                pass
+        pythoncom.CoUninitialize()
     return paths
 
 
@@ -62,7 +98,7 @@ def export_slides_libreoffice(pptx_path: Path, out_dir: Path) -> list[Path]:
     soffice = _find_soffice()
     if not soffice:
         raise RuntimeError(
-            "未找到 LibreOffice (soffice)。请安装 LibreOffice 或在本机安装 Microsoft PowerPoint。"
+            "Không tìm thấy Microsoft PowerPoint hoặc LibreOffice (soffice) để xuất hình slide."
         )
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -88,17 +124,17 @@ def export_slides_libreoffice(pptx_path: Path, out_dir: Path) -> list[Path]:
     if not pdf_path.is_file():
         pdfs = sorted(work.glob("*.pdf"))
         if not pdfs:
-            raise RuntimeError(f"LibreOffice 未生成 PDF: {work}")
+            raise RuntimeError(f"LibreOffice không tạo được PDF: {work}")
         pdf_path = pdfs[0]
 
     try:
         from pdf2image import convert_from_path
     except ImportError as e:
         raise RuntimeError(
-            "需要 pdf2image；Windows 上还需安装 Poppler 并加入 PATH。"
+            "Cần cài pdf2image và Poppler nếu máy không có Microsoft PowerPoint."
         ) from e
 
-    images = convert_from_path(str(pdf_path), dpi=150)
+    images = convert_from_path(str(pdf_path), dpi=200)
     paths: list[Path] = []
     for i, img in enumerate(images, start=1):
         png = out_dir / f"slide_{i:03d}.png"
@@ -123,6 +159,7 @@ def export_slide_video_win32com(
 
     slide_number: 1-based index.
     """
+    import pythoncom  # type: ignore[import-untyped]
     import win32com.client  # type: ignore[import-untyped]
 
     if slide_number < 1:
@@ -136,11 +173,31 @@ def export_slide_video_win32com(
     single_pptx = scratch / f"slide_{slide_number:03d}_only.pptx"
     shutil.copy2(pptx_path, single_pptx)
 
-    app = win32com.client.Dispatch("PowerPoint.Application")
-    app.Visible = 1
+    pythoncom.CoInitialize()
+    app = None
     pres = None
+    had_open = False
     try:
-        pres = app.Presentations.Open(str(single_pptx.resolve()), WithWindow=False)
+        app = win32com.client.Dispatch("PowerPoint.Application")
+        try:
+            had_open = app.Presentations.Count > 0
+        except Exception:
+            had_open = False
+        try:
+            pres = app.Presentations.Open(
+                str(single_pptx.resolve()),
+                ReadOnly=False,
+                Untitled=False,
+                WithWindow=False,
+            )
+        except Exception:
+            app.Visible = 1
+            pres = app.Presentations.Open(
+                str(single_pptx.resolve()),
+                ReadOnly=False,
+                Untitled=False,
+                WithWindow=True,
+            )
         target = slide_number
         while pres.Slides.Count > target:
             pres.Slides(pres.Slides.Count).Delete()
@@ -155,33 +212,58 @@ def export_slide_video_win32com(
             if status == 3:
                 break
             if status == 4:
-                raise RuntimeError(f"PowerPoint 导出第 {slide_number} 页视频失败")
+                raise RuntimeError(f"PowerPoint xuất video slide {slide_number} thất bại")
             elapsed += poll_interval
             if elapsed >= timeout_sec:
                 raise RuntimeError(
-                    f"PowerPoint 导出第 {slide_number} 页视频超时 ({timeout_sec}s)"
+                    f"PowerPoint xuất video slide {slide_number} quá thời gian ({timeout_sec}s)"
                 )
             time.sleep(poll_interval)
     finally:
         if pres is not None:
-            pres.Close()
-        app.Quit()
+            try:
+                pres.Close()
+            except Exception:
+                pass
+        if app is not None and not had_open:
+            try:
+                if app.Presentations.Count == 0:
+                    app.Quit()
+            except Exception:
+                pass
+        pythoncom.CoUninitialize()
 
     if not out_mp4.is_file():
-        raise RuntimeError(f"未生成动画视频: {out_mp4}")
+        raise RuntimeError(f"Không tạo được video hiệu ứng: {out_mp4}")
     return out_mp4
 
 
+LAST_RENDERER_USED: str = ""
+
+
 def export_slides(pptx_path: str | Path, out_dir: str | Path) -> list[Path]:
+    global LAST_RENDERER_USED
     pptx = Path(pptx_path).resolve()
     out = Path(out_dir).resolve()
     if not pptx.is_file():
         raise FileNotFoundError(pptx)
 
+    win_err: Exception | None = None
     if sys.platform == "win32":
         try:
-            return export_slides_win32com(pptx, out)
-        except Exception:
-            pass
+            res = export_slides_win32com(pptx, out)
+            LAST_RENDERER_USED = "Microsoft PowerPoint (Full HD 1920×1080)"
+            return res
+        except Exception as exc:
+            win_err = exc
 
-    return export_slides_libreoffice(pptx, out)
+    try:
+        res = export_slides_libreoffice(pptx, out)
+        LAST_RENDERER_USED = "LibreOffice (dự phòng)"
+        return res
+    except Exception as lo_exc:
+        if win_err is not None:
+            raise RuntimeError(
+                f"Không xuất được slide qua PowerPoint ({win_err}) lẫn LibreOffice ({lo_exc})."
+            ) from lo_exc
+        raise

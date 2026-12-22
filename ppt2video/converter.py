@@ -1,4 +1,4 @@
-"""End-to-end PPTX -> MP4 pipeline."""
+"""End-to-end PPTX -> 16:9 MP4 pipeline with per-slide script sync, ToonCraft captions & post-processing."""
 
 from __future__ import annotations
 
@@ -6,32 +6,62 @@ import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-
-from edge_tts.submaker import SubMaker
+from typing import Callable
 
 from .notes import extract_notes
 from .renderer import export_slide_video_win32com, export_slides
+from .script_io import load_script_file
 from .slide_detect import slides_needing_animation
-from .subtitles import merge_submakers, normalize_note_text, write_srt
-from .tts import text_to_speech, text_to_speech_with_subs
+from .subtitles import merge_cues, normalize_note_text, write_ass_subtitles, write_srt
+from .tts import (
+    TimedCue,
+    audio_extension_for,
+    text_to_speech,
+    text_to_speech_with_subs,
+)
 from .video import (
+    apply_post_processing,
     audio_duration,
     concat_clips,
+    concat_with_intro_outro,
     make_animated_slide_clip,
     make_slide_clip,
+    target_dimensions,
 )
+from .voices import DEFAULT_VOICE, resolve_voice
 
 
 @dataclass
 class ConvertOptions:
-    voice: str = "zh-CN-XiaoxiaoNeural"
+    voice: str = DEFAULT_VOICE
+    speed: float = 1.0
     rate: str = "+0%"
+    target_wpm: int = 0
+    engine: str = "auto"
+    vieneu_mode: str = "v3turbo"
+    vieneu_precision: str = "fp32"
+    aspect: str = "16:9"
+    video_resolution: int = 1080
+    slide_gap: float = 0.3
     default_slide_duration: float = 3.0
     fps: int = 30
-    video_resolution: int = 1080
     keep_temp: bool = False
     write_srt: bool = False
     srt_path: Path | None = None
+    caption_style: str = "tooncraft_pop"  # "tooncraft_pop" | "karaoke" | "box" | "ticker" | "none"
+    caption_hi_color: str = "#FACC15"
+    caption_bg: bool = False
+    # ToonCraft Pro post-processing
+    bgm_path: Path | None = None
+    bgm_volume: float = 0.16
+    auto_ducking: bool = True
+    loudnorm: bool = True
+    logo_path: Path | None = None
+    logo_pos: str = "tr"
+    logo_opacity: float = 0.88
+    intro_path: Path | None = None
+    outro_path: Path | None = None
+    script_path: Path | None = None
     export_animations: bool = True
 
 
@@ -42,70 +72,168 @@ class ConvertResult:
 
 
 def convert(
-    pptx_path: str | Path,
+    pptx_path: str | Path | None,
     output_path: str | Path,
     *,
     work_dir: str | Path | None = None,
     options: ConvertOptions | None = None,
+    scripts: list[str] | None = None,
+    preexported_slides: list[Path] | None = None,
+    on_progress: Callable[[str], None] | None = None,
+    on_step_progress: Callable[[int, int, str], None] | None = None,
 ) -> ConvertResult:
+    def _log(msg: str) -> None:
+        if on_progress:
+            on_progress(msg)
+
+    def _step(cur: int, tot: int, msg: str) -> None:
+        if on_step_progress:
+            on_step_progress(cur, tot, msg)
+
     opts = options or ConvertOptions()
-    pptx = Path(pptx_path).resolve()
+    pptx = Path(pptx_path).resolve() if (pptx_path and str(pptx_path).strip()) else None
+    has_pptx = bool(pptx and pptx.is_file())
     out = Path(output_path).resolve()
 
+    voice_id, resolved_engine = resolve_voice(opts.voice, engine=opts.engine)
+    audio_ext = audio_extension_for(voice_id, engine=resolved_engine)
+    vid_w, vid_h = target_dimensions(opts.aspect, opts.video_resolution)
+    aspect_label = f"16:9 ({vid_w}x{vid_h})" if opts.aspect == "16:9" else "Giữ nguyên slide"
+    cap_label = opts.caption_style if opts.caption_style != "none" else "Tắt"
+    _log(
+        f"Giọng: {voice_id} ({resolved_engine}) · Tốc độ: {opts.speed:.2f}x · "
+        f"Khung: {aspect_label} · Chữ chạy: {cap_label}"
+    )
+    _step(0, 100, "Đang khởi tạo...")
+
     if work_dir is None:
-        work = out.parent / f".{pptx.stem}_ppt2video_work"
+        stem = pptx.stem if has_pptx and pptx else out.stem
+        work = out.parent / f".{stem}_ppt2video_work"
     else:
         work = Path(work_dir).resolve()
 
     slides_dir = work / "slides"
     audio_dir = work / "audio"
     clips_dir = work / "clips"
+    subs_dir = work / "subs"
     anim_dir = work / "animated"
-    for d in (slides_dir, audio_dir, clips_dir, anim_dir):
+    for d in (slides_dir, audio_dir, clips_dir, subs_dir, anim_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    notes_list = extract_notes(pptx)
-    slide_images = export_slides(pptx, slides_dir)
+    notes_list = extract_notes(pptx) if has_pptx and pptx else []
+    valid_preexported = (
+        [Path(p) for p in preexported_slides if Path(p).is_file()]
+        if preexported_slides
+        else []
+    )
 
-    if len(slide_images) != len(notes_list):
-        raise RuntimeError(
-            f"幻灯片数量 ({len(slide_images)}) 与备注页数量 ({len(notes_list)}) 不一致"
-        )
+    if valid_preexported:
+        slide_images = valid_preexported
+        total_expected = len(slide_images)
+        _log(f"Sử dụng {total_expected} hình slide (bao gồm ảnh chèn thêm nếu có).")
+    elif has_pptx and pptx:
+        _log("Đang đọc cấu trúc PowerPoint...")
+        total_expected = len(notes_list)
+        _log(f"Đang xuất hình ảnh {total_expected} slide từ PowerPoint...")
+        slide_images = export_slides(pptx, slides_dir)
+        if len(slide_images) != total_expected:
+            raise RuntimeError(
+                f"Số lượng slide ảnh ({len(slide_images)}) không khớp số slide trong PowerPoint ({total_expected})"
+            )
+    else:
+        raise RuntimeError("Chưa có slide nào để xuất video. Hãy mở file PPTX hoặc thêm ảnh PNG/JPG.")
+
+    if scripts is not None:
+        slide_texts = [
+            scripts[i] if i < len(scripts) else ""
+            for i in range(total_expected)
+        ]
+        _log("Đang khớp kịch bản từ trình soạn thảo với từng hình slide...")
+    elif opts.script_path is not None:
+        slide_texts = load_script_file(opts.script_path, total_expected)
+        _log(f"Đã tải và khớp kịch bản từ file: {opts.script_path}")
+    else:
+        slide_texts = [
+            notes_list[i].notes if i < len(notes_list) else ""
+            for i in range(total_expected)
+        ]
 
     animated_slides: set[int] = set()
-    if opts.export_animations and sys.platform == "win32":
+    # Only export PowerPoint animations when slide list still matches unmodified PPTX count
+    if (
+        opts.export_animations
+        and sys.platform == "win32"
+        and has_pptx
+        and pptx
+        and len(notes_list) == total_expected
+    ):
         animated_slides = slides_needing_animation(pptx)
 
     clips: list[Path] = []
-    subtitle_segments: list[tuple[float, SubMaker]] = []
+    subtitle_segments: list[tuple[float, list[TimedCue]]] = []
     timeline_sec = 0.0
+    total_slides = len(slide_images)
+    total_units = max(1, total_slides + 3)
+    gap = max(0.0, float(opts.slide_gap))
+    burn_captions = opts.caption_style in ("tooncraft_pop", "karaoke", "box", "ticker")
+    need_cues = opts.write_srt or burn_captions
+    _step(1, total_units, f"Đã chuẩn bị {total_slides} slide...")
 
-    for i, (img, note) in enumerate(zip(slide_images, notes_list), start=1):
+    for i, (img, raw_text) in enumerate(zip(slide_images, slide_texts), start=1):
         audio: Path | None = None
-        slide_text = normalize_note_text(note.notes) if note.notes else ""
+        ass_path: Path | None = None
+        slide_text = normalize_note_text(raw_text) if raw_text else ""
 
         if slide_text:
-            audio = audio_dir / f"slide_{i:03d}.mp3"
-            if opts.write_srt:
-                _, submaker = text_to_speech_with_subs(
+            msg = f"[Slide {i}/{total_slides}] Đang tạo giọng đọc ({voice_id})..."
+            _log(msg)
+            _step(i, total_units, msg)
+            audio = audio_dir / f"slide_{i:03d}{audio_ext}"
+            if need_cues:
+                _, cues = text_to_speech_with_subs(
                     slide_text,
                     audio,
-                    voice=opts.voice,
+                    voice=voice_id,
+                    speed=opts.speed,
                     rate=opts.rate,
+                    target_wpm=opts.target_wpm,
+                    engine=resolved_engine,
+                    vieneu_mode=opts.vieneu_mode,
+                    vieneu_precision=opts.vieneu_precision,
                 )
-                subtitle_segments.append((timeline_sec, submaker))
+                subtitle_segments.append((timeline_sec, cues))
+                if burn_captions and cues:
+                    ass_path = write_ass_subtitles(
+                        cues,
+                        subs_dir / f"slide_{i:03d}.ass",
+                        style=opts.caption_style,
+                        highlight_color=opts.caption_hi_color,
+                        show_bg=opts.caption_bg,
+                        width=vid_w,
+                        height=vid_h,
+                    )
             else:
                 text_to_speech(
                     slide_text,
                     audio,
-                    voice=opts.voice,
+                    voice=voice_id,
+                    speed=opts.speed,
                     rate=opts.rate,
+                    target_wpm=opts.target_wpm,
+                    engine=resolved_engine,
+                    vieneu_mode=opts.vieneu_mode,
+                    vieneu_precision=opts.vieneu_precision,
                 )
+        else:
+            msg = f"[Slide {i}/{total_slides}] Slide không lời (hiển thị {opts.default_slide_duration:g}s)..."
+            _log(msg)
+            _step(i, total_units, msg)
 
         clip = clips_dir / f"slide_{i:03d}.mp4"
         slide_idx = i - 1
 
         if slide_idx in animated_slides and audio and audio.is_file():
+            _log(f"[Slide {i}/{total_slides}] Đang ghép video hiệu ứng 16:9...")
             anim_mp4 = anim_dir / f"slide_{i:03d}.ppt.mp4"
             export_slide_video_win32com(
                 pptx,
@@ -120,6 +248,10 @@ def convert(
                 audio,
                 clip,
                 fps=opts.fps,
+                aspect=opts.aspect,
+                resolution=opts.video_resolution,
+                slide_gap=gap,
+                subtitle_ass=ass_path,
             )
         else:
             make_slide_clip(
@@ -128,24 +260,74 @@ def convert(
                 clip,
                 default_duration=opts.default_slide_duration,
                 fps=opts.fps,
+                aspect=opts.aspect,
+                resolution=opts.video_resolution,
+                slide_gap=gap,
+                subtitle_ass=ass_path,
             )
         clips.append(clip)
 
         if audio and audio.is_file():
-            timeline_sec += audio_duration(audio)
+            timeline_sec += audio_duration(audio) + gap
         else:
-            timeline_sec += opts.default_slide_duration
+            timeline_sec += max(opts.default_slide_duration, 0.5)
 
-    concat_clips(clips, out)
+    has_post = bool(
+        (opts.bgm_path and Path(opts.bgm_path).is_file())
+        or (opts.logo_path and Path(opts.logo_path).is_file())
+        or opts.loudnorm
+    )
+    has_io = bool(
+        (opts.intro_path and Path(opts.intro_path).is_file())
+        or (opts.outro_path and Path(opts.outro_path).is_file())
+    )
+
+    _log("Đang ghép tất cả các slide thành video MP4...")
+    _step(total_slides + 1, total_units, "Đang ghép các slide thành video 16:9...")
+    merged_mp4 = work / "merged.mp4" if (has_post or has_io) else out
+    concat_clips(clips, merged_mp4)
+    current_mp4 = merged_mp4
+
+    if has_post:
+        _log("Đang áp dụng hậu kỳ (Logo / Nhạc nền Auto-Ducking / Loudnorm -14 LUFS)...")
+        _step(total_slides + 2, total_units, "Đang xử lý hậu kỳ (Logo / BGM / Loudnorm)...")
+        post_target = work / "post.mp4" if has_io else out
+        current_mp4 = apply_post_processing(
+            current_mp4,
+            post_target,
+            bgm_path=opts.bgm_path,
+            bgm_volume=opts.bgm_volume,
+            auto_ducking=opts.auto_ducking,
+            loudnorm=opts.loudnorm,
+            logo_path=opts.logo_path,
+            logo_pos=opts.logo_pos,
+            logo_opacity=opts.logo_opacity,
+            width=vid_w,
+        )
+
+    if has_io:
+        _log("Đang ghép Intro / Outro chuẩn 16:9...")
+        _step(total_slides + 2, total_units, "Đang ghép Intro / Outro...")
+        concat_with_intro_outro(
+            current_mp4,
+            out,
+            intro_path=opts.intro_path,
+            outro_path=opts.outro_path,
+            width=vid_w,
+            height=vid_h,
+            fps=opts.fps,
+        )
 
     srt_out: Path | None = None
     if opts.write_srt and subtitle_segments:
         srt_path = opts.srt_path or out.with_suffix(".srt")
-        srt_body = merge_submakers(subtitle_segments)
+        srt_body = merge_cues(subtitle_segments)
         write_srt(srt_body, srt_path)
         srt_out = srt_path.resolve()
 
     if not opts.keep_temp:
         shutil.rmtree(work, ignore_errors=True)
 
+    _log(f"Hoàn tất! Video đã lưu tại: {out}")
+    _step(total_units, total_units, "Hoàn tất xuất video MP4!")
     return ConvertResult(video=out, srt=srt_out)
