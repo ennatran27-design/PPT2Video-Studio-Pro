@@ -9,14 +9,66 @@ import sys
 from pathlib import Path
 
 
+_BINARY_CACHE: dict[str, str] = {}
+
+
 def _find_binary(name: str) -> str | None:
+    if name in _BINARY_CACHE and Path(_BINARY_CACHE[name]).is_file():
+        return _BINARY_CACHE[name]
+
     exe_name = f"{name}.exe" if sys.platform == "win32" else name
+    candidates: list[Path] = []
     if getattr(sys, "frozen", False):
         exe_dir = Path(sys.executable).resolve().parent
-        for candidate in (exe_dir / exe_name, exe_dir / "ffmpeg" / exe_name):
-            if candidate.is_file():
-                return str(candidate)
-    return shutil.which(name)
+        candidates.extend([exe_dir / exe_name, exe_dir / "ffmpeg" / exe_name])
+
+    for cand in candidates:
+        if cand.is_file():
+            _BINARY_CACHE[name] = str(cand)
+            return str(cand)
+
+    found = shutil.which(name)
+    if found:
+        _BINARY_CACHE[name] = found
+        return found
+
+    # Search project folder, built dist folder, and standard Windows FFmpeg install paths
+    proj_root = Path(__file__).resolve().parent.parent
+    extra_paths: list[Path] = [
+        proj_root / exe_name,
+        proj_root / "ffmpeg" / exe_name,
+        proj_root / "dist" / "PPT2Video_Pro" / exe_name,
+    ]
+    if sys.platform == "win32":
+        import os
+
+        local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        extra_paths.extend(
+            [
+                Path("C:/ffmpeg/bin") / exe_name,
+                Path("C:/Program Files/ffmpeg/bin") / exe_name,
+                Path.home() / "scoop" / "shims" / exe_name,
+                Path("C:/ProgramData/chocolatey/bin") / exe_name,
+            ]
+        )
+        for cand in extra_paths:
+            if cand.is_file():
+                _BINARY_CACHE[name] = str(cand)
+                return str(cand)
+
+        for search_root in (local_app / "ffmpeg", Path("C:/ffmpeg")):
+            if search_root.is_dir():
+                hit = next(search_root.rglob(exe_name), None)
+                if hit and hit.is_file():
+                    _BINARY_CACHE[name] = str(hit)
+                    return str(hit)
+    else:
+        for cand in extra_paths:
+            if cand.is_file():
+                _BINARY_CACHE[name] = str(cand)
+                return str(cand)
+
+    return None
 
 
 def _ffmpeg() -> str:
