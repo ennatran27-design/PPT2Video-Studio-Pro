@@ -330,6 +330,54 @@ class PPT2VideoStudioApp(ctk.CTk):
             fg_color=C_CTRL,
         )
 
+    def _fix_scrollable_repaint(self, sf: ctk.CTkScrollableFrame) -> None:
+        """Eliminate Windows Tk Canvas horizontal striping ('sọc sọc') when dragging scrollbar."""
+        try:
+            canvas = getattr(sf, "_parent_canvas", None)
+            scrollbar = getattr(sf, "_scrollbar", None)
+            if canvas is None:
+                return
+            canvas.configure(bd=0, highlightthickness=0)
+            repaint_job: list[str | None] = [None]
+
+            def _do_repaint() -> None:
+                repaint_job[0] = None
+                if self._closing:
+                    return
+                try:
+                    canvas.update_idletasks()
+                    if sys.platform == "win32":
+                        import ctypes
+
+                        hwnd = canvas.winfo_id()
+                        if hwnd:
+                            # RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW
+                            ctypes.windll.user32.RedrawWindow(hwnd, None, None, 0x0185)
+                except Exception:
+                    pass
+
+            def _schedule_repaint() -> None:
+                if repaint_job[0] is not None:
+                    try:
+                        self.after_cancel(repaint_job[0])
+                    except Exception:
+                        pass
+                repaint_job[0] = self.after(30, _do_repaint)
+
+            if scrollbar is not None:
+                def _clean_yview(*args: object) -> None:
+                    canvas.yview(*args)
+                    canvas.update_idletasks()
+                    _schedule_repaint()
+
+                scrollbar.configure(command=_clean_yview)
+                scrollbar.bind("<ButtonRelease-1>", lambda _e: _do_repaint(), add="+")
+
+            canvas.bind("<Configure>", lambda _e: _schedule_repaint(), add="+")
+            sf.bind("<MouseWheel>", lambda _e: _schedule_repaint(), add="+")
+        except Exception:
+            pass
+
     # ------------------------------------------------------------------ UI Build
 
     def _build_layout(self) -> None:
@@ -501,9 +549,17 @@ class PPT2VideoStudioApp(ctk.CTk):
             command=self._delete_current_slide,
         ).pack(side=tk.LEFT)
 
-        self.filmstrip = ctk.CTkScrollableFrame(left_panel, fg_color="transparent", corner_radius=8)
+        self.filmstrip = ctk.CTkScrollableFrame(
+            left_panel,
+            fg_color=C_SURFACE,
+            corner_radius=0,
+            scrollbar_fg_color=C_SURFACE,
+            scrollbar_button_color=C_CTRL,
+            scrollbar_button_hover_color=C_CTRL_HOVER,
+        )
         self.filmstrip.grid(row=2, column=0, sticky="nsew", padx=4, pady=(0, 6))
         self.filmstrip.grid_columnconfigure(0, weight=1)
+        self._fix_scrollable_repaint(self.filmstrip)
 
         ctk.CTkLabel(
             self.filmstrip,
@@ -709,10 +765,17 @@ class PPT2VideoStudioApp(ctk.CTk):
 
         # --- RIGHT: Scrollable Pro Control Panel ---
         right_panel = ctk.CTkScrollableFrame(
-            workspace, fg_color="transparent", corner_radius=8, width=372
+            workspace,
+            fg_color=C_BG,
+            corner_radius=0,
+            width=372,
+            scrollbar_fg_color=C_BG,
+            scrollbar_button_color=C_CTRL,
+            scrollbar_button_hover_color=C_CTRL_HOVER,
         )
         right_panel.grid(row=0, column=2, sticky="nsew")
         right_panel.grid_columnconfigure(0, weight=1)
+        self._fix_scrollable_repaint(right_panel)
 
         # Card 1: 27 Vietnamese Voices + Audition Button
         voice_card = ctk.CTkFrame(
