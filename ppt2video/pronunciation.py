@@ -16,9 +16,9 @@ import re
 # 1. Multi-word phrases & brand names (matched longest-first)
 # ---------------------------------------------------------------------------
 _PHRASE_MAP: list[tuple[str, str]] = [
-    ("The Rawlplug Company Ltd", "dơ rô plắc căm pơ ni li mít tịt"),
-    ("The Rawlplug Company", "dơ rô plắc căm pơ ni"),
-    ("Rawlplug Group", "rô plắc gờ rúp"),
+    ("The Rawlplug Company Ltd", "dơ râu pờ lớt căm pơ ni li mít tịt"),
+    ("The Rawlplug Company", "dơ râu pờ lớt căm pơ ni"),
+    ("Rawlplug Group", "râu pờ lớt gờ rúp"),
     ("Rawlings Brothers", "rô linh bờ ra dơ"),
     ("Szymon Siniakiewicz", "si môn si ni a kê vích"),
     ("HR Asia Award", "hát rờ ây giơ ơ uốt"),
@@ -50,7 +50,7 @@ _PHRASE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 # ---------------------------------------------------------------------------
 _WORD_MAP: dict[str, str] = {
     # Rawlplug presentation brands, names & technical acronyms (natural Vietnamese MC style)
-    "rawlplug": "rô plắc",
+    "rawlplug": "râu pờ lớt",
     "rawlings": "rô linh",
     "brothers": "bờ ra dơ",
     "glasgow": "gờ lát gâu",
