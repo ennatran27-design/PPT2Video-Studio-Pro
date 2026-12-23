@@ -105,7 +105,8 @@ def make_slide_clip(
     fps: int = 30,
     aspect: str = "16:9",
     resolution: int = 1080,
-    slide_gap: float = 0.3,
+    slide_gap: float = 1.2,
+    lead_in: float = 0.0,
     subtitle_ass: Path | None = None,
 ) -> Path:
     ffmpeg = _ffmpeg()
@@ -118,10 +119,18 @@ def make_slide_clip(
         vf = f"{vf},{ass_expr}"
 
     gap = max(0.0, float(slide_gap))
+    lead = max(0.0, float(lead_in))
 
     if audio and audio.is_file():
-        duration = audio_duration(audio) + gap
-        af = f"apad=pad_dur={gap:.3f},aresample=48000" if gap > 0.001 else "aresample=48000"
+        duration = lead + audio_duration(audio) + gap
+        af_parts: list[str] = []
+        if lead > 0.005:
+            lead_ms = int(round(lead * 1000))
+            af_parts.append(f"adelay={lead_ms}:all=1")
+        if gap > 0.001:
+            af_parts.append(f"apad=pad_dur={gap:.3f}")
+        af_parts.append("aresample=48000")
+        af = ",".join(af_parts)
         cmd = [
             ffmpeg,
             "-y",
@@ -156,6 +165,7 @@ def make_slide_clip(
             str(output.resolve()),
         ]
     else:
+        silent_dur = max(float(default_duration), lead + gap + 0.5, 0.5)
         cmd = [
             ffmpeg,
             "-y",
@@ -182,7 +192,7 @@ def make_slide_clip(
             "-ac",
             "2",
             "-t",
-            f"{max(default_duration, 0.5):.3f}",
+            f"{silent_dur:.3f}",
             "-r",
             str(fps),
             str(output.resolve()),
@@ -200,17 +210,19 @@ def make_animated_slide_clip(
     fps: int = 30,
     aspect: str = "16:9",
     resolution: int = 1080,
-    slide_gap: float = 0.3,
+    slide_gap: float = 1.2,
+    lead_in: float = 0.0,
     subtitle_ass: Path | None = None,
 ) -> Path:
     """
     Mux TTS audio over PowerPoint-exported slide video in target aspect ratio,
-    with optional burned-in ASS captions.
+    with optional lead-in pause, post-slide pause, and burned-in ASS captions.
     """
     ffmpeg = _ffmpeg()
     output.parent.mkdir(parents=True, exist_ok=True)
     gap = max(0.0, float(slide_gap))
-    audio_len = audio_duration(audio) + gap
+    lead = max(0.0, float(lead_in))
+    audio_len = lead + audio_duration(audio) + gap
     video_len = audio_duration(video)
 
     scale_f = build_video_scale_filter(aspect=aspect, resolution=resolution)
@@ -220,16 +232,23 @@ def make_animated_slide_clip(
         cwd, ass_expr = _build_ass_filter(subtitle_ass)
         ass_part = f",{ass_expr}"
 
-    pad = max(0.0, audio_len - video_len)
-    if pad > 0.01:
-        filter_v = (
-            f"[0:v]fps={fps},{scale_f},setpts=PTS-STARTPTS,"
-            f"tpad=stop_mode=clone:stop_duration={pad:.3f}{ass_part}[v]"
-        )
-    else:
-        filter_v = f"[0:v]fps={fps},{scale_f},setpts=PTS-STARTPTS{ass_part}[v]"
+    stop_pad = max(0.0, audio_len - (video_len + lead))
+    tpad_opts: list[str] = []
+    if lead > 0.01:
+        tpad_opts.append(f"start_mode=clone:start_duration={lead:.3f}")
+    if stop_pad > 0.01:
+        tpad_opts.append(f"stop_mode=clone:stop_duration={stop_pad:.3f}")
+    tpad_part = f",tpad={':'.join(tpad_opts)}" if tpad_opts else ""
+    filter_v = f"[0:v]fps={fps},{scale_f},setpts=PTS-STARTPTS{tpad_part}{ass_part}[v]"
 
-    af = f"[1:a:0]apad=pad_dur={gap:.3f},aresample=48000[a]" if gap > 0.001 else "[1:a:0]aresample=48000[a]"
+    af_parts: list[str] = []
+    if lead > 0.005:
+        lead_ms = int(round(lead * 1000))
+        af_parts.append(f"adelay={lead_ms}:all=1")
+    if gap > 0.001:
+        af_parts.append(f"apad=pad_dur={gap:.3f}")
+    af_parts.append("aresample=48000")
+    af = f"[1:a:0]{','.join(af_parts)}[a]"
     filter_complex = f"{filter_v};{af}"
 
     cmd = [
@@ -273,26 +292,224 @@ def _run_ffmpeg(cmd: list[str], *, cwd: str | None = None) -> None:
         raise RuntimeError(f"ffmpeg lỗi: {err}")
 
 
-def concat_clips(clips: list[Path], output: Path) -> Path:
+_AUTO_PRO_TRANSITIONS: tuple[str, ...] = (
+    "fade",
+    "smoothleft",
+    "dissolve",
+    "smoothright",
+    "smoothup",
+    "fadeblack",
+)
+
+_AUTO_CINEMA_TRANSITIONS: tuple[str, ...] = (
+    "fadeblack",
+    "zoomin",
+    "circleopen",
+    "diagtl",
+    "radial",
+    "horzopen",
+    "smoothleft",
+    "hlslice",
+)
+
+_AUTO_ALL_TRANSITIONS: tuple[str, ...] = (
+    "fade",
+    "smoothleft",
+    "wipeleft",
+    "zoomin",
+    "coverleft",
+    "diagtl",
+    "horzopen",
+    "dissolve",
+    "smoothup",
+    "circleopen",
+    "radial",
+    "revealright",
+    "slideleft",
+    "wipetl",
+    "vertopen",
+    "hlslice",
+    "smoothright",
+    "hlwind",
+    "squeezeh",
+    "fadeblack",
+)
+
+_VALID_XFADE_TRANSITIONS: set[str] = {
+    "fade",
+    "fadeblack",
+    "fadewhite",
+    "fadegrays",
+    "dissolve",
+    "distance",
+    "pixelize",
+    "smoothleft",
+    "smoothright",
+    "smoothup",
+    "smoothdown",
+    "slideleft",
+    "slideright",
+    "slideup",
+    "slidedown",
+    "coverleft",
+    "coverright",
+    "coverup",
+    "coverdown",
+    "revealleft",
+    "revealright",
+    "revealup",
+    "revealdown",
+    "wipeleft",
+    "wiperight",
+    "wipeup",
+    "wipedown",
+    "wipetl",
+    "wipetr",
+    "wipebl",
+    "wipebr",
+    "diagtl",
+    "diagtr",
+    "diagbl",
+    "diagbr",
+    "zoomin",
+    "circleopen",
+    "circleclose",
+    "circlecrop",
+    "rectcrop",
+    "horzopen",
+    "horzclose",
+    "vertopen",
+    "vertclose",
+    "radial",
+    "squeezeh",
+    "squeezev",
+    "hlslice",
+    "hrslice",
+    "vuslice",
+    "vdslice",
+    "hlwind",
+    "hrwind",
+    "vuwind",
+    "vdwind",
+}
+
+
+def concat_clips(
+    clips: list[Path],
+    output: Path,
+    *,
+    transition: str = "none",
+    transition_duration: float = 1.2,
+    fps: int = 30,
+) -> Path:
     ffmpeg = _ffmpeg()
     output.parent.mkdir(parents=True, exist_ok=True)
-    list_file = output.parent / "_concat_list.txt"
-    lines = [f"file '{c.resolve().as_posix()}'" for c in clips]
-    list_file.write_text("\n".join(lines), encoding="utf-8")
+    tr_key = (transition or "none").strip().lower()
+    tr_dur = max(0.0, min(3.0, float(transition_duration)))
 
-    cmd = [
-        ffmpeg,
-        "-y",
-        "-f",
-        "concat",
-        "-safe",
-        "0",
-        "-i",
-        str(list_file),
+    if tr_key == "none" or tr_dur < 0.08 or len(clips) <= 1:
+        list_file = output.parent / "_concat_list.txt"
+        lines = [f"file '{c.resolve().as_posix()}'" for c in clips]
+        list_file.write_text("\n".join(lines), encoding="utf-8")
+
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(list_file),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            str(output),
+        ]
+        _run_ffmpeg(cmd)
+        list_file.unlink(missing_ok=True)
+        return output
+
+    # Smooth PowerPoint-style xfade + acrossfade transition graph
+    durations = [max(0.5, audio_duration(c)) for c in clips]
+    fc_parts: list[str] = []
+    for idx in range(len(clips)):
+        fc_parts.append(
+            f"[{idx}:v]fps={fps},format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[v{idx}]"
+        )
+        fc_parts.append(
+            f"[{idx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+            f"asetpts=PTS-STARTPTS[a{idx}]"
+        )
+
+    v_cur = "[v0]"
+    a_cur = "[a0]"
+    cum_dur = durations[0]
+
+    for idx in range(1, len(clips)):
+        tk = min(tr_dur, durations[idx - 1] * 0.45, durations[idx] * 0.45)
+        tk = max(0.08, tk)
+        offset = max(0.0, cum_dur - tk)
+        if tr_key == "auto_pro":
+            tr_name = _AUTO_PRO_TRANSITIONS[(idx - 1) % len(_AUTO_PRO_TRANSITIONS)]
+        elif tr_key == "auto_cinema":
+            tr_name = _AUTO_CINEMA_TRANSITIONS[(idx - 1) % len(_AUTO_CINEMA_TRANSITIONS)]
+        elif tr_key == "auto_all":
+            tr_name = _AUTO_ALL_TRANSITIONS[(idx - 1) % len(_AUTO_ALL_TRANSITIONS)]
+        elif tr_key in _VALID_XFADE_TRANSITIONS:
+            tr_name = tr_key
+        else:
+            tr_name = "fade"
+
+        v_next = f"[vx{idx}]"
+        a_next = f"[ax{idx}]"
+        fc_parts.append(
+            f"{v_cur}[v{idx}]xfade=transition={tr_name}:duration={tk:.3f}:offset={offset:.3f}{v_next}"
+        )
+        fc_parts.append(f"{a_cur}[a{idx}]acrossfade=d={tk:.3f}:c1=qsin:c2=qsin{a_next}")
+        v_cur = v_next
+        a_cur = a_next
+        cum_dur = offset + durations[idx]
+
+    # Graceful cinema fade-in at video start and fade-out at end
+    fade_in = min(0.55, cum_dur * 0.15)
+    fade_out = min(0.75, cum_dur * 0.15)
+    fade_out_st = max(0.0, cum_dur - fade_out)
+    fc_parts.append(
+        f"{v_cur}fade=t=in:st=0:d={fade_in:.3f},fade=t=out:st={fade_out_st:.3f}:d={fade_out:.3f}[vout]"
+    )
+
+    cmd = [ffmpeg, "-y"]
+    for c in clips:
+        cmd += ["-i", str(c.resolve())]
+    cmd += [
+        "-filter_complex",
+        ";".join(fc_parts),
+        "-map",
+        "[vout]",
+        "-map",
+        a_cur,
         "-c:v",
         "libx264",
         "-preset",
         "fast",
+        "-crf",
+        "18",
         "-pix_fmt",
         "yuv420p",
         "-c:a",
@@ -308,7 +525,6 @@ def concat_clips(clips: list[Path], output: Path) -> Path:
         str(output),
     ]
     _run_ffmpeg(cmd)
-    list_file.unlink(missing_ok=True)
     return output
 
 

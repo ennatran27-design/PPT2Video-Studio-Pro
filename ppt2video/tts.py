@@ -13,6 +13,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+from .pronunciation import phoneticize_english_for_vieneu
 from .script_io import clean_narration_for_tts
 from .voices import DEFAULT_VOICE, EngineType, resolve_voice
 
@@ -34,6 +35,30 @@ def _get_vieneu(mode: str = "v3turbo", precision: str = "fp32") -> Any:
     key = (mode, precision)
     if key in _VIENEU_CACHE:
         return _VIENEU_CACHE[key]
+
+    import io
+    import os
+    import sys
+
+    class _SafeNull(io.TextIOBase):
+        encoding = "utf-8"
+
+        def write(self, s: str) -> int:
+            return len(s) if s else 0
+
+        def flush(self) -> None:
+            pass
+
+        def isatty(self) -> bool:
+            return False
+
+    if sys.stdout is None:
+        sys.stdout = _SafeNull()
+    if sys.stderr is None:
+        sys.stderr = _SafeNull()
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    os.environ.setdefault("TQDM_DISABLE", "1")
 
     try:
         from vieneu import Vieneu  # type: ignore[import-untyped]
@@ -264,7 +289,7 @@ def _split_clauses_for_sync(text: str) -> list[tuple[str, float]]:
         sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", para) if s.strip()]
         for s_idx, sent in enumerate(sentences):
             is_last_sent = s_idx == len(sentences) - 1
-            end_pause = 0.48 if (is_last_sent and p_idx < len(paragraphs) - 1) else 0.34
+            end_pause = 0.60 if (is_last_sent and p_idx < len(paragraphs) - 1) else 0.42
             words = sent.split()
             if len(words) <= 10 or "," not in sent:
                 clauses.append((sent, end_pause))
@@ -279,7 +304,7 @@ def _split_clauses_for_sync(text: str) -> list[tuple[str, float]]:
                 else:
                     merged.append(part)
             for c_idx, piece in enumerate(merged):
-                pause = end_pause if c_idx == len(merged) - 1 else 0.16
+                pause = end_pause if c_idx == len(merged) - 1 else 0.20
                 clauses.append((piece, pause))
 
     return clauses or [(text.strip(), 0.0)]
@@ -649,12 +674,14 @@ def synthesize_vieneu(
     target_wpm: int = 0,
     vieneu_mode: str = "v3turbo",
     vieneu_precision: str = "fp32",
+    english_phonetics: bool = True,
 ) -> Path:
     """Synthesize Vietnamese speech locally with VieNeu-TTS."""
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     tts = _get_vieneu(mode=vieneu_mode, precision=vieneu_precision)
-    audio = tts.infer(text, voice=voice)
+    spoken = phoneticize_english_for_vieneu(text) if english_phonetics else text
+    audio = tts.infer(spoken, voice=voice)
     tts.save(audio, str(out))
     if target_wpm > 0:
         _apply_target_wpm(out, text, target_wpm)
@@ -674,6 +701,7 @@ def synthesize_vieneu_with_subs(
     target_wpm: int = 0,
     vieneu_mode: str = "v3turbo",
     vieneu_precision: str = "fp32",
+    english_phonetics: bool = True,
 ) -> tuple[Path, list[TimedCue]]:
     """
     Synthesize Vietnamese speech clause-by-clause with VieNeu-TTS and align
@@ -696,7 +724,12 @@ def synthesize_vieneu_with_subs(
                 if not clause_txt.strip():
                     continue
                 tmp_wav = td_path / f"c_{idx:03d}.wav"
-                audio = tts.infer(clause_txt, voice=voice)
+                spoken_clause = (
+                    phoneticize_english_for_vieneu(clause_txt)
+                    if english_phonetics
+                    else clause_txt
+                )
+                audio = tts.infer(spoken_clause, voice=voice)
                 tts.save(audio, str(tmp_wav))
                 nch, sw, sr, trimmed_pcm, trimmed_dur, aligned_words = _trim_and_align_clause(
                     tmp_wav, clause_txt, cursor_sec
@@ -763,6 +796,7 @@ def synthesize_vieneu_with_subs(
             target_wpm=target_wpm,
             vieneu_mode=vieneu_mode,
             vieneu_precision=vieneu_precision,
+            english_phonetics=english_phonetics,
         )
         from .video import audio_duration
 
@@ -780,6 +814,7 @@ def text_to_speech(
     engine: str = "auto",
     vieneu_mode: str = "v3turbo",
     vieneu_precision: str = "fp32",
+    english_phonetics: bool = True,
 ) -> Path:
     cleaned = clean_narration_for_tts(text)
     voice_id, resolved_engine = resolve_voice(voice, engine=engine)
@@ -793,6 +828,7 @@ def text_to_speech(
             target_wpm=target_wpm,
             vieneu_mode=vieneu_mode,
             vieneu_precision=vieneu_precision,
+            english_phonetics=english_phonetics,
         )
     edge_rate = "+0%" if target_wpm > 0 else speed_to_edge_rate(speed=speed, rate=rate)
     out = asyncio.run(
@@ -814,6 +850,7 @@ def text_to_speech_with_subs(
     engine: str = "auto",
     vieneu_mode: str = "v3turbo",
     vieneu_precision: str = "fp32",
+    english_phonetics: bool = True,
 ) -> tuple[Path, list[TimedCue]]:
     cleaned = clean_narration_for_tts(text)
     voice_id, resolved_engine = resolve_voice(voice, engine=engine)
@@ -827,6 +864,7 @@ def text_to_speech_with_subs(
             target_wpm=target_wpm,
             vieneu_mode=vieneu_mode,
             vieneu_precision=vieneu_precision,
+            english_phonetics=english_phonetics,
         )
 
     edge_rate = "+0%" if target_wpm > 0 else speed_to_edge_rate(speed=speed, rate=rate)

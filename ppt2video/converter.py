@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 import sys
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 from typing import Callable
 
@@ -13,6 +14,7 @@ from .renderer import export_slide_video_win32com, export_slides
 from .script_io import load_script_file
 from .slide_detect import slides_needing_animation
 from .subtitles import merge_cues, normalize_note_text, write_ass_subtitles, write_srt
+from .translator import resolve_caption_langs, translate_clauses
 from .tts import (
     TimedCue,
     audio_extension_for,
@@ -31,26 +33,53 @@ from .video import (
 from .voices import DEFAULT_VOICE, resolve_voice
 
 
+def _shift_cues(cues: list[TimedCue], offset_sec: float) -> list[TimedCue]:
+    """Shift cue and per-word timestamps by +offset_sec to match slide lead-in silence."""
+    if offset_sec <= 0.001 or not cues:
+        return cues
+    delta = timedelta(seconds=offset_sec)
+    shifted: list[TimedCue] = []
+    for c in cues:
+        new_words = (
+            [(w, ws + offset_sec, we + offset_sec) for (w, ws, we) in c.words]
+            if c.words
+            else None
+        )
+        shifted.append(
+            TimedCue(
+                start=c.start + delta,
+                end=c.end + delta,
+                content=c.content,
+                words=new_words,
+            )
+        )
+    return shifted
+
+
 @dataclass
 class ConvertOptions:
     voice: str = DEFAULT_VOICE
-    speed: float = 1.0
+    speed: float = 0.95
     rate: str = "+0%"
     target_wpm: int = 0
     engine: str = "auto"
     vieneu_mode: str = "v3turbo"
     vieneu_precision: str = "fp32"
+    english_phonetics: bool = True
     aspect: str = "16:9"
     video_resolution: int = 1080
-    slide_gap: float = 0.3
+    slide_gap: float = 1.2
     default_slide_duration: float = 3.0
     fps: int = 30
     keep_temp: bool = False
     write_srt: bool = False
     srt_path: Path | None = None
     caption_style: str = "tooncraft_pop"  # "tooncraft_pop" | "karaoke" | "box" | "ticker" | "none"
+    caption_lang: str = "en_pl"  # "en_pl" | "vi" | "en" | "pl" | "vi_en" | "vi_pl"
     caption_hi_color: str = "#FACC15"
     caption_bg: bool = False
+    transition: str = "fade"  # "fade" | "smoothleft" | "slideleft" | "wipeleft" | "dissolve" | "auto_pro" | "none" ...
+    transition_duration: float = 1.2
     # ToonCraft Pro post-processing
     bgm_path: Path | None = None
     bgm_volume: float = 0.16
@@ -100,9 +129,12 @@ def convert(
     vid_w, vid_h = target_dimensions(opts.aspect, opts.video_resolution)
     aspect_label = f"16:9 ({vid_w}x{vid_h})" if opts.aspect == "16:9" else "Giữ nguyên slide"
     cap_label = opts.caption_style if opts.caption_style != "none" else "Tắt"
+    top_lang, bot_lang = resolve_caption_langs(opts.caption_lang)
+    lang_tag = f"{top_lang.upper()}+{bot_lang.upper()}" if bot_lang else top_lang.upper()
     _log(
-        f"Giọng: {voice_id} ({resolved_engine}) · Tốc độ: {opts.speed:.2f}x · "
-        f"Khung: {aspect_label} · Chữ chạy: {cap_label}"
+        f"Giọng Việt: {voice_id} ({resolved_engine}) · Tốc độ: {opts.speed:.2f}x · "
+        f"Nghỉ sau slide: {opts.slide_gap:g}s · Chuyển cảnh: {opts.transition} ({opts.transition_duration:g}s) · "
+        f"Khung: {aspect_label} · Chữ chạy: {cap_label} ({lang_tag})"
     )
     _step(0, 100, "Đang khởi tạo...")
 
@@ -175,6 +207,9 @@ def convert(
     total_slides = len(slide_images)
     total_units = max(1, total_slides + 3)
     gap = max(0.0, float(opts.slide_gap))
+    tr_key = (opts.transition or "none").strip().lower()
+    tr_dur = max(0.0, min(3.0, float(opts.transition_duration)))
+    use_trans = tr_key != "none" and tr_dur >= 0.08 and total_slides > 1
     burn_captions = opts.caption_style in ("tooncraft_pop", "karaoke", "box", "ticker")
     need_cues = opts.write_srt or burn_captions
     _step(1, total_units, f"Đã chuẩn bị {total_slides} slide...")
@@ -184,13 +219,24 @@ def convert(
         ass_path: Path | None = None
         slide_text = normalize_note_text(raw_text) if raw_text else ""
 
+        # Natural presenter choreography:
+        # 1) After slide i finishes speaking -> silent presenter pause (`gap`, default 1.2s)
+        # 2) Then slow smooth transition (`tr_dur`, default 1.2s) glides silently to slide i+1
+        # 3) Slide i+1 settles calmly for 0.45s BEFORE starting its voice & subtitles!
+        if use_trans:
+            lead_in = 0.50 if i == 1 else (tr_dur + 0.45)
+            effective_gap = (gap + tr_dur) if i < total_slides else max(gap, 1.4)
+        else:
+            lead_in = 0.35 if i == 1 else 0.30
+            effective_gap = gap if i < total_slides else max(gap, 0.8)
+
         if slide_text:
             msg = f"[Slide {i}/{total_slides}] Đang tạo giọng đọc ({voice_id})..."
             _log(msg)
             _step(i, total_units, msg)
             audio = audio_dir / f"slide_{i:03d}{audio_ext}"
             if need_cues:
-                _, cues = text_to_speech_with_subs(
+                _, raw_cues = text_to_speech_with_subs(
                     slide_text,
                     audio,
                     voice=voice_id,
@@ -200,8 +246,37 @@ def convert(
                     engine=resolved_engine,
                     vieneu_mode=opts.vieneu_mode,
                     vieneu_precision=opts.vieneu_precision,
+                    english_phonetics=opts.english_phonetics,
                 )
-                subtitle_segments.append((timeline_sec, cues))
+                cues = _shift_cues(raw_cues, lead_in)
+                top_texts: list[str] | None = None
+                bot_texts: list[str] | None = None
+                if cues and (top_lang != "vi" or bot_lang is not None):
+                    _log(f"[Slide {i}/{total_slides}] Đang dịch chữ chạy {lang_tag} khớp chuẩn từng câu...")
+                    src_clauses = [c.content for c in cues]
+                    top_texts = (
+                        src_clauses
+                        if top_lang == "vi"
+                        else translate_clauses(src_clauses, top_lang, source_lang="vi")
+                    )
+                    if bot_lang is not None:
+                        bot_texts = (
+                            src_clauses
+                            if bot_lang == "vi"
+                            else translate_clauses(src_clauses, bot_lang, source_lang="vi")
+                        )
+
+                if top_texts is not None or bot_texts is not None:
+                    srt_cues: list[TimedCue] = []
+                    for c_idx, cue in enumerate(cues):
+                        t_line = top_texts[c_idx] if (top_texts and c_idx < len(top_texts)) else cue.content
+                        b_line = bot_texts[c_idx] if (bot_texts and c_idx < len(bot_texts)) else ""
+                        combined = f"{t_line}\n{b_line}".strip() if b_line else t_line
+                        srt_cues.append(TimedCue(start=cue.start, end=cue.end, content=combined))
+                    subtitle_segments.append((timeline_sec, srt_cues))
+                else:
+                    subtitle_segments.append((timeline_sec, cues))
+
                 if burn_captions and cues:
                     ass_path = write_ass_subtitles(
                         cues,
@@ -211,6 +286,8 @@ def convert(
                         show_bg=opts.caption_bg,
                         width=vid_w,
                         height=vid_h,
+                        top_texts=top_texts,
+                        bottom_texts=bot_texts,
                     )
             else:
                 text_to_speech(
@@ -223,6 +300,7 @@ def convert(
                     engine=resolved_engine,
                     vieneu_mode=opts.vieneu_mode,
                     vieneu_precision=opts.vieneu_precision,
+                    english_phonetics=opts.english_phonetics,
                 )
         else:
             msg = f"[Slide {i}/{total_slides}] Slide không lời (hiển thị {opts.default_slide_duration:g}s)..."
@@ -250,7 +328,8 @@ def convert(
                 fps=opts.fps,
                 aspect=opts.aspect,
                 resolution=opts.video_resolution,
-                slide_gap=gap,
+                slide_gap=effective_gap,
+                lead_in=lead_in,
                 subtitle_ass=ass_path,
             )
         else:
@@ -262,15 +341,18 @@ def convert(
                 fps=opts.fps,
                 aspect=opts.aspect,
                 resolution=opts.video_resolution,
-                slide_gap=gap,
+                slide_gap=effective_gap,
+                lead_in=lead_in,
                 subtitle_ass=ass_path,
             )
         clips.append(clip)
 
         if audio and audio.is_file():
-            timeline_sec += audio_duration(audio) + gap
+            clip_dur = lead_in + audio_duration(audio) + effective_gap
         else:
-            timeline_sec += max(opts.default_slide_duration, 0.5)
+            clip_dur = max(opts.default_slide_duration, lead_in + effective_gap + 0.5, 0.5)
+        overlap = min(tr_dur, clip_dur * 0.45) if (use_trans and i < total_slides) else 0.0
+        timeline_sec += max(0.0, clip_dur - overlap)
 
     has_post = bool(
         (opts.bgm_path and Path(opts.bgm_path).is_file())
@@ -282,10 +364,17 @@ def convert(
         or (opts.outro_path and Path(opts.outro_path).is_file())
     )
 
-    _log("Đang ghép tất cả các slide thành video MP4...")
-    _step(total_slides + 1, total_units, "Đang ghép các slide thành video 16:9...")
+    tr_label = f" (chuyển cảnh: {opts.transition} · {opts.transition_duration:g}s)" if (opts.transition != "none" and len(clips) > 1) else ""
+    _log(f"Đang ghép tất cả các slide thành video MP4{tr_label}...")
+    _step(total_slides + 1, total_units, f"Đang ghép slide mượt mà{tr_label}...")
     merged_mp4 = work / "merged.mp4" if (has_post or has_io) else out
-    concat_clips(clips, merged_mp4)
+    concat_clips(
+        clips,
+        merged_mp4,
+        transition=opts.transition,
+        transition_duration=opts.transition_duration,
+        fps=opts.fps,
+    )
     current_mp4 = merged_mp4
 
     if has_post:

@@ -286,6 +286,141 @@ def _build_karaoke_text(
     return " ".join(parts)
 
 
+def _word_spoken_weight(word: str) -> float:
+    """Estimate natural spoken duration weight for Latin/English/Polish/Vietnamese words."""
+    clean = _clean_caption_word(word)
+    if not clean:
+        return 0.5
+    # Count vowel groups as an approximation of syllable count, blended with length
+    vowels = "aeiouyąęóáàảãạăắằẳẵặâấầẩẫậéèẻẽẹêếềểễệíìỉĩịóòỏõọôốồổỗộơớờởỡợúùủũụưứừửữựýỳỷỹỵ"
+    low = clean.lower()
+    syllables = 0
+    in_v = False
+    for ch in low:
+        if ch in vowels:
+            if not in_v:
+                syllables += 1
+                in_v = True
+        else:
+            in_v = False
+    syllables = max(1, syllables)
+    return 0.65 * syllables + 0.22 * len(clean) + (0.45 if any(c.isdigit() for c in clean) else 0.0)
+
+
+def _split_words_into_k(words: list[str], k: int) -> list[list[str]]:
+    """Split a word list evenly into exactly k balanced chunks (never returning empty chunks if words is non-empty)."""
+    if k <= 1:
+        return [list(words)]
+    n = len(words)
+    if n == 0:
+        return [[] for _ in range(k)]
+    if n < k:
+        # Hold the short phrase cleanly across all k sub-segments so the companion line never vanishes
+        return [list(words) for _ in range(k)]
+    base, rem = divmod(n, k)
+    chunks: list[list[str]] = []
+    pos = 0
+    for idx in range(k):
+        sz = base + (1 if idx < rem else 0)
+        chunks.append(words[pos : pos + sz])
+        pos += sz
+    return chunks
+
+
+def _cue_speech_window(cue: _CueLike) -> tuple[float, float]:
+    """Return the exact spoken speech envelope (start_s, end_s) of a cue from PCM/WordBoundary alignment when present."""
+    exact_words = getattr(cue, "words", None)
+    if exact_words:
+        s = float(exact_words[0][1])
+        e = max(s + 0.12, float(exact_words[-1][2]))
+        return s, e
+    s = cue.start.total_seconds()
+    e = max(s + 0.12, cue.end.total_seconds())
+    return s, e
+
+
+def _partition_window_weights(
+    start_s: float,
+    end_s: float,
+    weights: list[float],
+) -> list[tuple[float, float]]:
+    """Partition [start_s, end_s] into contiguous sub-windows proportional to weights."""
+    if not weights:
+        return []
+    total = sum(max(0.1, w) for w in weights) or 1.0
+    dur = max(0.06, end_s - start_s)
+    out: list[tuple[float, float]] = []
+    cur = start_s
+    for idx, w in enumerate(weights):
+        nxt = end_s if idx == len(weights) - 1 else cur + dur * (max(0.1, w) / total)
+        out.append((cur, max(nxt, cur + 0.02)))
+        cur = nxt
+    return out
+
+
+def _emit_pop_word_events(
+    words: list[str],
+    seg_s: float,
+    seg_e: float,
+    *,
+    layer: int,
+    style_name: str,
+    active_color: str,
+    idle_color: str,
+    spoken_color: str | None = None,
+    pop_scale: int = 104,
+) -> list[str]:
+    """Emit word-by-word running highlight ASS Dialogue lines across an exact [seg_s, seg_e] window."""
+    if not words or seg_e <= seg_s + 0.005:
+        return []
+    weights = [_word_spoken_weight(w) for w in words]
+    slots = _partition_window_weights(seg_s, seg_e, weights)
+    events: list[str] = []
+    for k, (ts, te) in enumerate(slots):
+        if k + 1 < len(slots):
+            te = slots[k + 1][0]
+        else:
+            te = seg_e
+        if te <= ts + 0.005:
+            continue
+        parts: list[str] = []
+        for j, raw_w in enumerate(words):
+            word_txt = _escape_ass(raw_w)
+            if j == k:
+                parts.append(
+                    f"{{\\c{active_color}\\fscx{pop_scale}\\fscy{pop_scale}}}{word_txt}"
+                    f"{{\\c{idle_color}\\fscx100\\fscy100}}"
+                )
+            elif spoken_color is not None and j < k:
+                parts.append(f"{{\\c{spoken_color}}}{word_txt}{{\\c{idle_color}}}")
+            else:
+                parts.append(word_txt)
+        events.append(
+            f"Dialogue: {layer},{_format_ass_timestamp(timedelta(seconds=ts))},"
+            f"{_format_ass_timestamp(timedelta(seconds=te))},{style_name},,0,0,0,,{' '.join(parts)}"
+        )
+    return events
+
+
+def _build_karaoke_from_words(words: list[str], duration_sec: float) -> str:
+    """Wrap clean words in ASS \\kf sweep tags weighted by spoken length."""
+    if not words:
+        return ""
+    total_cs = max(8, int(round(duration_sec * 100)))
+    weights = [_word_spoken_weight(w) for w in words]
+    total_w = sum(weights) or 1.0
+    parts: list[str] = []
+    used = 0
+    for idx, (word, w) in enumerate(zip(words, weights)):
+        if idx == len(words) - 1:
+            cs = max(1, total_cs - used)
+        else:
+            cs = max(1, int(round(total_cs * w / total_w)))
+            used += cs
+        parts.append(f"{{\\kf{cs}}}{_escape_ass(word)}")
+    return " ".join(parts)
+
+
 def write_ass_subtitles(
     cues: Iterable[_CueLike],
     path: str | Path,
@@ -295,42 +430,297 @@ def write_ass_subtitles(
     show_bg: bool = False,
     width: int = 1920,
     height: int = 1080,
+    top_texts: list[str] | None = None,
+    bottom_texts: list[str] | None = None,
 ) -> Path:
     """
     Write an ASS subtitle file for burning pro-channel animated captions onto video.
 
+    Supports both:
+    - Single-language captions (`bottom_texts is None`), using exact PCM word timings when
+      `top_texts is None`, or exact clause speech envelopes when `top_texts` is translated.
+    - Lockstep bilingual dual-track captions (`top_texts` + `bottom_texts`, e.g. English on top
+      with accent highlight + Polish right below in comfortable readable white), synchronized
+      down to the exact same [start, end] sub-segment windows with zero vertical overlap.
+
     Styles:
     - 'tooncraft_pop': Clean broadcast/YouTube style (Be Vietnam Pro, crisp thin outline,
-      soft shadow, NO black box by default, millisecond word-synced highlight, punctuation-free).
+      soft shadow, NO black box by default, word-synced highlight, punctuation-free).
     - 'karaoke': Smooth word-by-word karaoke sweep (\\kf).
     - 'box': Corporate-grade crisp text on a subtle semi-transparent dark bar.
     - 'ticker': Smooth horizontal scrolling text bar (right-to-left news ticker) at bottom.
     """
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    cue_list = [c for c in cues if (c.content or "").strip()]
+    raw_cues = list(cues)
+
+    # Keep cue indices aligned with optional translated text lists
+    indexed: list[tuple[int, _CueLike]] = [
+        (idx, c) for idx, c in enumerate(raw_cues) if (c.content or "").strip()
+    ]
+    cue_list = [c for _, c in indexed]
 
     font_name = resolve_caption_font()
-    # Pro YouTube / Netflix / VTV broadcast proportion: ~37px at 1080p, ~24px at 720p
-    font_size = max(22, int(round(height * 0.034)))
-    margin_v = max(24, int(round(height * 0.044)))
-    margin_h = max(64, int(round(width * 0.08)))
-    pc = "&H00F8FAFC"  # Crisp warm broadcast white (no harsh clipping)
     hc = _hex_to_ass_bgr(highlight_color)
+    pc = "&H00F8FAFC"  # Crisp warm broadcast white (no harsh clipping)
+
+    # Comfortable readable white palette for bottom (Polish) companion running line
+    bot_idle = "&H00C6D0DC"    # Soft readable off-white (upcoming words)
+    bot_spoken = "&H00E8EEF5"  # Warm clean white (already spoken words)
+    bot_active = "&H00FFFFFF"  # Crisp bright white (active running word)
+
+    is_dual = bottom_texts is not None and any((t or "").strip() for t in bottom_texts)
+
+    if is_dual:
+        # Dual-track layout: larger comfortable broadcast sizing with generous gap — zero vertical overlap
+        top_size = max(25, int(round(height * 0.040)))      # ~43px at 1080p
+        bot_size = max(20, int(round(height * 0.031)))      # ~33px at 1080p
+        margin_h = max(56, int(round(width * 0.065)))       # ~125px at 1920w
+        top_margin_v = max(68, int(round(height * 0.098)))  # ~106px from bottom
+        bot_margin_v = max(24, int(round(height * 0.034)))  # ~37px from bottom (~28px clean gap!)
+
+        if style == "box" or (show_bg and style in ("tooncraft_pop", "karaoke")):
+            top_border = "3,7,0"
+            bot_border = "3,6,0"
+            top_out_c = "&H55090D16"
+            top_back_c = "&H55090D16"
+            bot_out_c = "&H50090D16"
+            bot_back_c = "&H50090D16"
+        else:
+            top_border = "1,2.5,1.6"
+            bot_border = "1,2.2,1.4"
+            top_out_c = "&H280F172A"
+            top_back_c = "&H78000000"
+            bot_out_c = "&H280F172A"
+            bot_back_c = "&H78000000"
+
+        if style == "karaoke":
+            top_style = (
+                f"Style: TopLine,{font_name},{top_size},"
+                f"{hc},{pc},{top_out_c},{top_back_c},"
+                f"-1,0,0,0,100,100,0.3,0,{top_border},2,{margin_h},{margin_h},{top_margin_v},1"
+            )
+            bot_style = (
+                f"Style: BotLine,{font_name},{bot_size},"
+                f"{bot_active},{bot_idle},{bot_out_c},{bot_back_c},"
+                f"-1,0,0,0,100,100,0.3,0,{bot_border},2,{margin_h},{margin_h},{bot_margin_v},1"
+            )
+        elif style == "ticker":
+            top_style = (
+                f"Style: TopLine,{font_name},{max(24, int(round(height * 0.037)))},"
+                f"{hc},{pc},&H280F172A,&H78000000,"
+                f"-1,0,0,0,100,100,0.3,0,1,2.3,1.4,1,0,0,{top_margin_v},1"
+            )
+            bot_style = (
+                f"Style: BotLine,{font_name},{max(19, int(round(height * 0.029)))},"
+                f"{bot_spoken},{bot_idle},&H280F172A,&H78000000,"
+                f"-1,0,0,0,100,100,0.3,0,1,2.0,1.2,1,0,0,{bot_margin_v},1"
+            )
+        else:
+            top_style = (
+                f"Style: TopLine,{font_name},{top_size},"
+                f"{pc},{hc},{top_out_c},{top_back_c},"
+                f"-1,0,0,0,100,100,0.3,0,{top_border},2,{margin_h},{margin_h},{top_margin_v},1"
+            )
+            bot_style = (
+                f"Style: BotLine,{font_name},{bot_size},"
+                f"{bot_idle},{bot_active},{bot_out_c},{bot_back_c},"
+                f"-1,0,0,0,100,100,0.3,0,{bot_border},2,{margin_h},{margin_h},{bot_margin_v},1"
+            )
+
+        lines = [
+            "[Script Info]",
+            "ScriptType: v4.00+",
+            f"PlayResX: {width}",
+            f"PlayResY: {height}",
+            "WrapStyle: 2",
+            "ScaledBorderAndShadow: yes",
+            "",
+            "[V4+ Styles]",
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+            "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+            "Alignment, MarginL, MarginR, MarginV, Encoding",
+            top_style,
+            bot_style,
+            "",
+            "[Events]",
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+        ]
+
+        if cue_list:
+            # Resolve top & bottom cleaned text per cue
+            resolved_pairs: list[tuple[_CueLike, list[str], list[str]]] = []
+            for orig_idx, cue in indexed:
+                raw_top = (
+                    top_texts[orig_idx]
+                    if (top_texts is not None and orig_idx < len(top_texts))
+                    else cue.content
+                )
+                raw_bot = (
+                    bottom_texts[orig_idx]
+                    if (bottom_texts is not None and orig_idx < len(bottom_texts))
+                    else ""
+                )
+                tw = [w for w in (_clean_caption_word(tok) for tok in (raw_top or "").split()) if w]
+                bw = [w for w in (_clean_caption_word(tok) for tok in (raw_bot or "").split()) if w]
+                if tw or bw:
+                    resolved_pairs.append((cue, tw, bw))
+
+            if style == "ticker" and resolved_pairs:
+                top_full = "   •   ".join(" ".join(tw) for _, tw, _ in resolved_pairs if tw)
+                bot_full = "   •   ".join(" ".join(bw) for _, _, bw in resolved_pairs if bw)
+                start_td = resolved_pairs[0][0].start
+                end_td = resolved_pairs[-1][0].end
+                y_top = int(height - max(88, height * 0.100))
+                y_bot = int(height - max(32, height * 0.038))
+                if top_full:
+                    est_top = int(len(top_full) * max(24, height * 0.037) * 0.56)
+                    lines.append(
+                        f"Dialogue: 0,{_format_ass_timestamp(start_td)},{_format_ass_timestamp(end_td)},"
+                        f"TopLine,,0,0,0,,{{\\q2\\move({width + 40},{y_top},{-est_top - 80},{y_top})}}"
+                        f"{_escape_ass(top_full)}"
+                    )
+                if bot_full:
+                    est_bot = int(len(bot_full) * max(19, height * 0.029) * 0.54)
+                    lines.append(
+                        f"Dialogue: 1,{_format_ass_timestamp(start_td)},{_format_ass_timestamp(end_td)},"
+                        f"BotLine,,0,0,0,,{{\\q2\\move({width + 40},{y_bot},{-est_bot - 80},{y_bot})}}"
+                        f"{_escape_ass(bot_full)}"
+                    )
+            else:
+                # Strict 1-line budget for larger 43px/33px fonts so TopLine & BotLine NEVER wrap into each other
+                max_top_w = 7 if width >= height else 4
+                max_bot_w = 8 if width >= height else 4
+                max_top_ch = 46 if width >= height else 23
+                max_bot_ch = 54 if width >= height else 27
+
+                # Build synchronized segments across all cues
+                sync_segs: list[tuple[float, float, list[str], list[str]]] = []
+                for p_idx, (cue, tw, bw) in enumerate(resolved_pairs):
+                    c_start, c_end = _cue_speech_window(cue)
+                    next_start = (
+                        _cue_speech_window(resolved_pairs[p_idx + 1][0])[0]
+                        if p_idx + 1 < len(resolved_pairs)
+                        else None
+                    )
+                    # Gentle breath hold without ever overlapping the next clause
+                    if next_start is not None:
+                        c_end = min(c_end + 0.06, next_start)
+                    else:
+                        c_end = c_end + 0.06
+                    if c_end <= c_start + 0.04:
+                        c_end = c_start + 0.04
+                        if next_start is not None:
+                            c_end = min(c_end, next_start)
+                    if c_end <= c_start:
+                        continue
+
+                    top_str = " ".join(tw)
+                    bot_str = " ".join(bw)
+                    k_top = max(
+                        1,
+                        (len(tw) + max_top_w - 1) // max_top_w if tw else 1,
+                        (len(top_str) + max_top_ch - 1) // max_top_ch if top_str else 1,
+                    )
+                    k_bot = max(
+                        1,
+                        (len(bw) + max_bot_w - 1) // max_bot_w if bw else 1,
+                        (len(bot_str) + max_bot_ch - 1) // max_bot_ch if bot_str else 1,
+                    )
+                    k = max(1, k_top, k_bot)
+                    # Avoid degenerate over-splitting when both lines are very short
+                    max_possible = max(len(tw), len(bw), 1)
+                    k = min(k, max_possible)
+
+                    top_chunks = _split_words_into_k(tw, k)
+                    bot_chunks = _split_words_into_k(bw, k)
+
+                    seg_weights: list[float] = []
+                    for tc, bc in zip(top_chunks, bot_chunks):
+                        wt = sum(_word_spoken_weight(w) for w in tc) if tc else 0.0
+                        wb = sum(_word_spoken_weight(w) for w in bc) if bc else 0.0
+                        seg_weights.append(max(1.0, (wt + wb) * 0.5))
+
+                    windows = _partition_window_weights(c_start, c_end, seg_weights)
+                    for (ws, we), tc, bc in zip(windows, top_chunks, bot_chunks):
+                        sync_segs.append((ws, we, tc, bc))
+
+                for seg_s, seg_e, tc, bc in sync_segs:
+                    dur = max(0.06, seg_e - seg_s)
+                    if style == "tooncraft_pop":
+                        if tc:
+                            lines.extend(
+                                _emit_pop_word_events(
+                                    tc,
+                                    seg_s,
+                                    seg_e,
+                                    layer=0,
+                                    style_name="TopLine",
+                                    active_color=hc,
+                                    idle_color=pc,
+                                    spoken_color=None,
+                                    pop_scale=104,
+                                )
+                            )
+                        if bc:
+                            lines.extend(
+                                _emit_pop_word_events(
+                                    bc,
+                                    seg_s,
+                                    seg_e,
+                                    layer=1,
+                                    style_name="BotLine",
+                                    active_color=bot_active,
+                                    idle_color=bot_idle,
+                                    spoken_color=bot_spoken,
+                                    pop_scale=103,
+                                )
+                            )
+                    elif style == "karaoke":
+                        s_str = _format_ass_timestamp(timedelta(seconds=seg_s))
+                        e_str = _format_ass_timestamp(timedelta(seconds=seg_e))
+                        if tc:
+                            lines.append(
+                                f"Dialogue: 0,{s_str},{e_str},TopLine,,0,0,0,,{_build_karaoke_from_words(tc, dur)}"
+                            )
+                        if bc:
+                            lines.append(
+                                f"Dialogue: 1,{s_str},{e_str},BotLine,,0,0,0,,{_build_karaoke_from_words(bc, dur)}"
+                            )
+                    else:
+                        s_str = _format_ass_timestamp(timedelta(seconds=seg_s))
+                        e_str = _format_ass_timestamp(timedelta(seconds=seg_e))
+                        if tc:
+                            lines.append(
+                                f"Dialogue: 0,{s_str},{e_str},TopLine,,0,0,0,,{_escape_ass(' '.join(tc))}"
+                            )
+                        if bc:
+                            lines.append(
+                                f"Dialogue: 1,{s_str},{e_str},BotLine,,0,0,0,,{_escape_ass(' '.join(bc))}"
+                            )
+
+        out.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
+        return out
+
+    # ---------------- Single-language caption mode ----------------
+    # Larger comfortable broadcast proportion: ~45px at 1080p, ~30px at 720p
+    font_size = max(26, int(round(height * 0.042)))
+    margin_v = max(28, int(round(height * 0.048)))
+    margin_h = max(56, int(round(width * 0.068)))
 
     if style == "tooncraft_pop":
         if show_bg:
             style_line = (
                 f"Style: Default,{font_name},{font_size},"
                 f"{pc},{hc},&H55090D16,&H55090D16,"
-                f"-1,0,0,0,100,100,0.4,0,3,6,0,2,{margin_h},{margin_h},{margin_v},1"
+                f"-1,0,0,0,100,100,0.4,0,3,7,0,2,{margin_h},{margin_h},{margin_v},1"
             )
         else:
             # BorderStyle=1: NO black box — sleek thin dark edge + subtle cinema drop-shadow
             style_line = (
                 f"Style: Default,{font_name},{font_size},"
                 f"{pc},{hc},&H280F172A,&H78000000,"
-                f"-1,0,0,0,100,100,0.4,0,1,2.2,1.4,2,{margin_h},{margin_h},{margin_v},1"
+                f"-1,0,0,0,100,100,0.4,0,1,2.5,1.6,2,{margin_h},{margin_h},{margin_v},1"
             )
     elif style == "box":
         style_line = (
@@ -339,11 +729,11 @@ def write_ass_subtitles(
             f"-1,0,0,0,100,100,0.4,0,3,8,0,2,{margin_h},{margin_h},{margin_v},1"
         )
     elif style == "ticker":
-        ticker_size = max(20, int(round(height * 0.031)))
+        ticker_size = max(24, int(round(height * 0.037)))
         style_line = (
             f"Style: Default,{font_name},{ticker_size},"
             f"{pc},{pc},&H280F172A,&H78000000,"
-            f"-1,0,0,0,100,100,0.4,0,1,2.0,1.2,1,0,0,{max(16, int(height * 0.028))},1"
+            f"-1,0,0,0,100,100,0.4,0,1,2.3,1.4,1,0,0,{max(18, int(height * 0.032))},1"
         )
     else:
         # 'karaoke': sweeps SecondaryColour (White) -> PrimaryColour (highlight_color)
@@ -351,13 +741,13 @@ def write_ass_subtitles(
             style_line = (
                 f"Style: Default,{font_name},{font_size},"
                 f"{hc},{pc},&H55090D16,&H55090D16,"
-                f"-1,0,0,0,100,100,0.4,0,3,6,0,2,{margin_h},{margin_h},{margin_v},1"
+                f"-1,0,0,0,100,100,0.4,0,3,7,0,2,{margin_h},{margin_h},{margin_v},1"
             )
         else:
             style_line = (
                 f"Style: Default,{font_name},{font_size},"
                 f"{hc},{pc},&H280F172A,&H78000000,"
-                f"-1,0,0,0,100,100,0.4,0,1,2.2,1.4,2,{margin_h},{margin_h},{margin_v},1"
+                f"-1,0,0,0,100,100,0.4,0,1,2.5,1.6,2,{margin_h},{margin_h},{margin_v},1"
             )
 
     lines = [
@@ -378,46 +768,98 @@ def write_ass_subtitles(
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
 
-    if style == "tooncraft_pop" and cue_list:
-        timed_words = _cues_to_timed_words(cue_list)
-        max_words = 8 if width >= height else 4
-        groups = _split_balanced_groups(timed_words, max_words=max_words)
+    # When single-language translated text (`top_texts`) is provided, align translated words to each cue's spoken envelope
+    use_translated_single = top_texts is not None
 
-        for g_idx, grp in enumerate(groups):
-            next_grp_start = (
-                float(groups[g_idx + 1][0]["s"])
-                if g_idx + 1 < len(groups)
-                else None
-            )
-            for k, cw in enumerate(grp):
-                ts = float(cw["s"])
-                if k + 1 < len(grp):
-                    te = float(grp[k + 1]["s"])
-                else:
-                    # Hold last word cleanly through its spoken end without ever overlapping next group
-                    te = max(float(cw["e"]), ts + 0.08)
-                    if next_grp_start is not None:
-                        te = min(te + 0.08, next_grp_start)
-                if te <= ts + 0.01:
-                    te = ts + 0.03
-                    if next_grp_start is not None and k == len(grp) - 1:
-                        te = min(te, next_grp_start)
-                if te <= ts:
+    if style == "tooncraft_pop" and cue_list:
+        if use_translated_single:
+            max_w = 7 if width >= height else 4
+            max_ch = 48 if width >= height else 23
+            for p_idx, (orig_idx, cue) in enumerate(indexed):
+                txt = top_texts[orig_idx] if orig_idx < len(top_texts) else cue.content
+                tw = [w for w in (_clean_caption_word(tok) for tok in (txt or "").split()) if w]
+                if not tw:
                     continue
-                parts = []
-                for j, item in enumerate(grp):
-                    word_txt = _escape_ass(str(item["w"]))
-                    if j == k:
-                        # Subtle refined 104% active-word emphasis (no clunky jump)
-                        parts.append(f"{{\\c{hc}\\fscx104\\fscy104}}{word_txt}{{\\c{pc}\\fscx100\\fscy100}}")
-                    else:
-                        parts.append(word_txt)
-                lines.append(
-                    f"Dialogue: 0,{_format_ass_timestamp(timedelta(seconds=ts))},"
-                    f"{_format_ass_timestamp(timedelta(seconds=te))},Default,,0,0,0,,{' '.join(parts)}"
+                c_start, c_end = _cue_speech_window(cue)
+                next_start = (
+                    _cue_speech_window(indexed[p_idx + 1][1])[0]
+                    if p_idx + 1 < len(indexed)
+                    else None
                 )
+                if next_start is not None:
+                    c_end = min(c_end + 0.06, next_start)
+                else:
+                    c_end = c_end + 0.06
+                if c_end <= c_start:
+                    continue
+                joined = " ".join(tw)
+                k = max(
+                    1,
+                    (len(tw) + max_w - 1) // max_w,
+                    (len(joined) + max_ch - 1) // max_ch,
+                )
+                k = min(k, len(tw))
+                chunks = _split_words_into_k(tw, k)
+                seg_w = [max(1.0, sum(_word_spoken_weight(w) for w in ch)) for ch in chunks]
+                for (ws, we), ch in zip(_partition_window_weights(c_start, c_end, seg_w), chunks):
+                    lines.extend(
+                        _emit_pop_word_events(
+                            ch,
+                            ws,
+                            we,
+                            layer=0,
+                            style_name="Default",
+                            active_color=hc,
+                            idle_color=pc,
+                            pop_scale=104,
+                        )
+                    )
+        else:
+            timed_words = _cues_to_timed_words(cue_list)
+            max_words = 8 if width >= height else 4
+            groups = _split_balanced_groups(timed_words, max_words=max_words)
+
+            for g_idx, grp in enumerate(groups):
+                next_grp_start = (
+                    float(groups[g_idx + 1][0]["s"])
+                    if g_idx + 1 < len(groups)
+                    else None
+                )
+                for k, cw in enumerate(grp):
+                    ts = float(cw["s"])
+                    if k + 1 < len(grp):
+                        te = float(grp[k + 1]["s"])
+                    else:
+                        # Hold last word cleanly through its spoken end without ever overlapping next group
+                        te = max(float(cw["e"]), ts + 0.08)
+                        if next_grp_start is not None:
+                            te = min(te + 0.08, next_grp_start)
+                    if te <= ts + 0.01:
+                        te = ts + 0.03
+                        if next_grp_start is not None and k == len(grp) - 1:
+                            te = min(te, next_grp_start)
+                    if te <= ts:
+                        continue
+                    parts = []
+                    for j, item in enumerate(grp):
+                        word_txt = _escape_ass(str(item["w"]))
+                        if j == k:
+                            # Subtle refined 104% active-word emphasis (no clunky jump)
+                            parts.append(f"{{\\c{hc}\\fscx104\\fscy104}}{word_txt}{{\\c{pc}\\fscx100\\fscy100}}")
+                        else:
+                            parts.append(word_txt)
+                    lines.append(
+                        f"Dialogue: 0,{_format_ass_timestamp(timedelta(seconds=ts))},"
+                        f"{_format_ass_timestamp(timedelta(seconds=te))},Default,,0,0,0,,{' '.join(parts)}"
+                    )
     elif style == "ticker" and cue_list:
-        cleaned_chunks = [_clean_caption_line(c.content) for c in cue_list]
+        if use_translated_single:
+            cleaned_chunks = [
+                _clean_caption_line(top_texts[orig_idx] if orig_idx < len(top_texts) else cue.content)
+                for orig_idx, cue in indexed
+            ]
+        else:
+            cleaned_chunks = [_clean_caption_line(c.content) for c in cue_list]
         full_text = "   •   ".join(c for c in cleaned_chunks if c)
         start_td = cue_list[0].start
         end_td = cue_list[-1].end
@@ -430,20 +872,26 @@ def write_ass_subtitles(
             f"Dialogue: 0,{_format_ass_timestamp(start_td)},{_format_ass_timestamp(end_td)},Default,,0,0,0,,{moved}"
         )
     else:
-        for cue in cue_list:
+        for orig_idx, cue in indexed:
             start_str = _format_ass_timestamp(cue.start)
             end_str = _format_ass_timestamp(cue.end)
             dur = max(0.2, (cue.end - cue.start).total_seconds())
+            disp_text = (
+                top_texts[orig_idx]
+                if (use_translated_single and orig_idx < len(top_texts))
+                else cue.content.strip()
+            )
             if style == "karaoke":
                 body = _build_karaoke_text(
-                    cue.content.strip(),
+                    disp_text,
                     dur,
-                    exact_words=getattr(cue, "words", None),
+                    exact_words=None if use_translated_single else getattr(cue, "words", None),
                 )
             else:
-                body = _escape_ass(_clean_caption_line(cue.content))
+                body = _escape_ass(_clean_caption_line(disp_text))
             if body:
                 lines.append(f"Dialogue: 0,{start_str},{end_str},Default,,0,0,0,,{body}")
 
     out.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
     return out
+

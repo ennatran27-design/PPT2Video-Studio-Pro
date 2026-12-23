@@ -155,8 +155,19 @@ def build(onefile: bool = False) -> Path:
     if sys.platform == "win32":
         cmd += ["--hidden-import", "win32com.client", "--hidden-import", "pythoncom"]
 
-    # Collect VieNeu-TTS & its assets/phonemizer automatically if installed
-    for optional_pkg in ("vieneu", "vieneu_utils", "sea_g2p", "onnxruntime", "soundfile", "soxr"):
+    # Collect VieNeu-TTS & its assets/phonemizer/HF hub automatically if installed
+    for optional_pkg in (
+        "vieneu",
+        "vieneu_utils",
+        "sea_g2p",
+        "onnxruntime",
+        "soundfile",
+        "soxr",
+        "tokenizers",
+        "kaldi_native_fbank",
+        "huggingface_hub",
+        "certifi",
+    ):
         if _has_module(optional_pkg):
             cmd += ["--collect-all", optional_pkg]
 
@@ -173,9 +184,16 @@ def build(onefile: bool = False) -> Path:
         target_dir = root / "dist" / APP_NAME
         out_exe = target_dir / f"{APP_NAME}.exe"
 
-    # Copy ffmpeg.exe and ffprobe.exe next to the built .exe so it runs anywhere
+    # Copy ffmpeg.exe and ffprobe.exe next to the built .exe so it runs on any PC
     for tool in ("ffmpeg", "ffprobe"):
+        exe_name = f"{tool}.exe" if sys.platform == "win32" else tool
         found = shutil.which(tool)
+        if not found and sys.platform == "win32":
+            local_ff = Path.home() / "AppData" / "Local" / "ffmpeg"
+            if local_ff.is_dir():
+                hit = next(local_ff.rglob(exe_name), None)
+                if hit:
+                    found = str(hit)
         if found:
             dst = target_dir / Path(found).name
             if not dst.exists():
@@ -188,6 +206,49 @@ def build(onefile: bool = False) -> Path:
     return out_exe
 
 
+def package_portable_zip(root: Path) -> Path:
+    """Package dist/PPT2Video_Pro into a self-contained portable ZIP ready to share to other PCs."""
+    import zipfile
+
+    dist_dir = root / "dist" / APP_NAME
+    if not (dist_dir / f"{APP_NAME}.exe").is_file():
+        build(onefile=False)
+
+    guide = (
+        "PPT2Video Studio Pro — Bản Portable (Chạy ngay không cần cài đặt)\r\n"
+        "==================================================================\r\n"
+        "1. Giải nén TOÀN BỘ file ZIP này ra một thư mục (vd: D:\\PPT2Video_Pro).\r\n"
+        "   (Không bấm chạy trực tiếp bên trong cửa sổ ZIP!)\r\n"
+        "2. Mở file PPT2Video_Pro.exe để dùng ngay.\r\n"
+        "   (Hoặc bấm đúp Tao_Shortcut_Desktop.bat để tạo icon ngoài Desktop).\r\n"
+        "3. Lưu ý cho máy tính nhận:\r\n"
+        "   - KHÔNG cần cài Python hay FFmpeg (đã đóng gói sẵn).\r\n"
+        "   - Lần đầu nghe thử/xuất giọng Hải Đăng (VieNeu TTS), máy mới cần mạng 1 lần để tự tải bộ giọng (~200MB), sau đó chạy offline hoàn toàn.\r\n"
+        "   - Mở file PowerPoint (.pptx) cần máy có Microsoft PowerPoint; hoặc bấm '+ Thêm ảnh' để tạo video trực tiếp từ ảnh PNG/JPG.\r\n"
+    )
+    (dist_dir / "HUONG_DAN_SU_DUNG.txt").write_text(guide, encoding="utf-8-sig")
+
+    bat = (
+        "@echo off\r\n"
+        "powershell -NoProfile -Command \"$ws=New-Object -ComObject WScript.Shell;"
+        "$sc=$ws.CreateShortcut([Environment]::GetFolderPath('Desktop')+'\\PPT2Video Studio Pro.lnk');"
+        "$sc.TargetPath='%~dp0PPT2Video_Pro.exe';$sc.WorkingDirectory='%~dp0';"
+        "$sc.IconLocation='%~dp0PPT2Video_Pro.exe,0';$sc.Save()\"\r\n"
+        "echo Da tao icon PPT2Video Studio Pro ngoai Desktop!\r\n"
+        "pause\r\n"
+    )
+    (dist_dir / "Tao_Shortcut_Desktop.bat").write_text(bat, encoding="ascii")
+
+    zip_path = root / f"{APP_NAME}_Portable.zip"
+    if zip_path.exists():
+        zip_path.unlink()
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for p in sorted(dist_dir.rglob("*")):
+            if p.is_file():
+                zf.write(p, arcname=str(Path(APP_NAME) / p.relative_to(dist_dir)))
+    return zip_path
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Đóng gói PPT2Video Studio Pro thành file .exe")
     parser.add_argument(
@@ -195,8 +256,16 @@ def main() -> int:
         action="store_true",
         help="Gom thành 1 file .exe duy nhất (mặc định --onedir để mở nhanh và ổn định hơn)",
     )
+    parser.add_argument(
+        "--zip",
+        action="store_true",
+        help="Đóng gói kèm hướng dẫn & shortcut thành file PPT2Video_Pro_Portable.zip gửi qua máy khác",
+    )
     args = parser.parse_args()
     build(onefile=args.onefile)
+    if args.zip and not args.onefile:
+        z = package_portable_zip(Path(__file__).resolve().parent)
+        print(f"ĐÃ TẠO GÓI GỬI MÁY KHÁC: {z} ({z.stat().st_size / 1048576:.1f} MB)")
     return 0
 
 

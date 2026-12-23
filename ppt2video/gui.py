@@ -51,6 +51,15 @@ CAPTION_PRESETS: dict[str, str] = {
     "Tắt chữ chạy trên video": "none",
 }
 
+CAPTION_LANG_PRESETS: dict[str, str] = {
+    "Song ngữ: Tiếng Anh (trên) + Ba Lan (dưới)": "en_pl",
+    "Tiếng Việt (theo kịch bản gốc)": "vi",
+    "Chỉ Tiếng Anh (dịch từ tiếng Việt)": "en",
+    "Chỉ Tiếng Ba Lan (dịch từ tiếng Việt)": "pl",
+    "Song ngữ: Tiếng Việt (trên) + Tiếng Anh (dưới)": "vi_en",
+    "Song ngữ: Tiếng Việt (trên) + Ba Lan (dưới)": "vi_pl",
+}
+
 CAPTION_COLORS: dict[str, str] = {
     "Vàng Gold (#FACC15)": "#FACC15",
     "Xanh Neon ToonCraft (#39FF14)": "#39FF14",
@@ -63,6 +72,35 @@ LOGO_POS_PRESETS: dict[str, str] = {
     "Góc trên trái": "tl",
     "Góc dưới phải": "br",
     "Góc dưới trái": "bl",
+}
+
+TRANSITION_PRESETS: dict[str, str] = {
+    "Mờ dần mượt (Fade — Chuẩn PowerPoint)": "fade",
+    "✨ Tự động Doanh nghiệp (Auto Pro — 6 kiểu)": "auto_pro",
+    "🎬 Tự động Điện ảnh (Auto Cinema — 8 kiểu)": "auto_cinema",
+    "🎲 Tự động Đa dạng (Auto All — 20 kiểu)": "auto_all",
+    "Trượt mượt sang trái (Smooth Left)": "smoothleft",
+    "Trượt mượt sang phải (Smooth Right)": "smoothright",
+    "Trượt mượt lên trên (Smooth Up)": "smoothup",
+    "Đẩy ngang PowerPoint (Slide Left)": "slideleft",
+    "Phủ đè sang trái (Cover Left)": "coverleft",
+    "Vén mở sang phải (Reveal Right)": "revealright",
+    "Quét màn sang trái (Wipe Left)": "wipeleft",
+    "Quét màn chéo góc (Wipe TL)": "wipetl",
+    "Gạt chéo mượt (Diag TL)": "diagtl",
+    "Mở rèm ngang giữa (Horz Open)": "horzopen",
+    "Mở rèm dọc giữa (Vert Open)": "vertopen",
+    "Phóng to mượt (Zoom In)": "zoomin",
+    "Mở vòng tròn (Circle Open)": "circleopen",
+    "Cắt vòng tròn (Circle Crop)": "circlecrop",
+    "Quét kim đồng hồ (Radial)": "radial",
+    "Tan rã tinh tế (Dissolve)": "dissolve",
+    "Chuyển qua nền đen (Fade Black)": "fadeblack",
+    "Chuyển qua nền trắng (Fade White)": "fadewhite",
+    "Cắt lát ngang (Slice Left)": "hlslice",
+    "Sóng gió ngang (Wind Left)": "hlwind",
+    "Ép khung co giãn (Squeeze H)": "squeezeh",
+    "Không hiệu ứng (Cắt thẳng)": "none",
 }
 
 # Exact ToonCraft-Studio restrained dark obsidian palette + readable high-contrast gold accents
@@ -204,15 +242,19 @@ class PPT2VideoStudioApp(ctk.CTk):
         self.voice_var = tk.StringVar(value="")
         self.aspect_var = tk.StringVar(value="16:9 Full HD (1920×1080)")
         self.caption_var = tk.StringVar(value="ToonCraft Pop-Highlight (phóng từng chữ)")
+        self.caption_lang_var = tk.StringVar(value="Song ngữ: Tiếng Anh (trên) + Ba Lan (dưới)")
         self.caption_color_var = tk.StringVar(value="Vàng Gold (#FACC15)")
         self.caption_bg_var = tk.BooleanVar(value=False)
-        self.speed_val: float = 1.00
+        self.transition_var = tk.StringVar(value="Mờ dần mượt (Fade — Chuẩn PowerPoint)")
+        self.transition_dur_var = tk.StringVar(value="1.2")
+        self.speed_val: float = 0.95
         self.target_wpm_var = tk.StringVar(value="0")
         self.auto_clean_var = tk.BooleanVar(value=True)
-        self.gap_var = tk.StringVar(value="0.3")
+        self.gap_var = tk.StringVar(value="1.2")
         self.duration_var = tk.StringVar(value="3")
         self.srt_var = tk.BooleanVar(value=True)
         self.anim_var = tk.BooleanVar(value=True)
+        self.english_phonetics_var = tk.BooleanVar(value=True)
         self.fast_cpu_var = tk.BooleanVar(value=False)
 
         # ToonCraft Pro post-processing vars
@@ -745,7 +787,7 @@ class PPT2VideoStudioApp(ctk.CTk):
         ).pack(side=tk.LEFT)
         self.speed_badge = ctk.CTkLabel(
             s_top,
-            text="1.00x",
+            text="0.95x",
             font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
             fg_color=C_GOLD_PILL,
             text_color=C_GOLD,
@@ -766,7 +808,7 @@ class PPT2VideoStudioApp(ctk.CTk):
             button_hover_color=C_GOLD_HOVER,
             command=self._on_speed_change,
         )
-        self.speed_slider.set(1.00)
+        self.speed_slider.set(0.95)
         self.speed_slider.pack(fill=tk.X, padx=12, pady=(2, 8))
 
         ctk.CTkLabel(
@@ -845,6 +887,25 @@ class PPT2VideoStudioApp(ctk.CTk):
             dropdown_text_color=C_TEXT,
         ).pack(fill=tk.X, padx=12, pady=(0, 6))
 
+        ctk.CTkLabel(
+            opt_card,
+            text="Ngôn ngữ chữ chạy (giọng đọc vẫn tiếng Việt):",
+            font=ctk.CTkFont(size=11),
+            text_color=C_MUTED,
+        ).pack(anchor="w", padx=12, pady=(2, 2))
+        ctk.CTkOptionMenu(
+            opt_card,
+            variable=self.caption_lang_var,
+            values=list(CAPTION_LANG_PRESETS.keys()),
+            height=30,
+            fg_color=C_CARD,
+            button_color=C_CTRL,
+            button_hover_color=C_CTRL_HOVER,
+            text_color=C_TEXT,
+            dropdown_fg_color=C_SURFACE,
+            dropdown_text_color=C_TEXT,
+        ).pack(fill=tk.X, padx=12, pady=(0, 6))
+
         cc_row = ctk.CTkFrame(opt_card, fg_color="transparent")
         cc_row.pack(fill=tk.X, padx=12, pady=(0, 8))
         ctk.CTkLabel(cc_row, text="Màu nhấn:", font=ctk.CTkFont(size=11), text_color=C_MUTED).pack(side=tk.LEFT, padx=(0, 6))
@@ -861,13 +922,42 @@ class PPT2VideoStudioApp(ctk.CTk):
             dropdown_text_color=C_TEXT,
         ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
+        ctk.CTkLabel(opt_card, text="Hiệu ứng chuyển cảnh mượt (kiểu PowerPoint):", font=ctk.CTkFont(size=11), text_color=C_MUTED).pack(
+            anchor="w", padx=12, pady=(2, 2)
+        )
+        tr_row = ctk.CTkFrame(opt_card, fg_color="transparent")
+        tr_row.pack(fill=tk.X, padx=12, pady=(0, 8))
+        ctk.CTkOptionMenu(
+            tr_row,
+            variable=self.transition_var,
+            values=list(TRANSITION_PRESETS.keys()),
+            height=28,
+            fg_color=C_CARD,
+            button_color=C_CTRL,
+            button_hover_color=C_CTRL_HOVER,
+            text_color=C_TEXT,
+            dropdown_fg_color=C_SURFACE,
+            dropdown_text_color=C_TEXT,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        ctk.CTkEntry(
+            tr_row,
+            textvariable=self.transition_dur_var,
+            width=42,
+            height=28,
+            fg_color=C_CARD,
+            border_color=C_BORDER,
+            text_color=C_TEXT,
+        ).pack(side=tk.LEFT)
+        ctk.CTkLabel(tr_row, text="s", font=ctk.CTkFont(size=11), text_color=C_MUTED).pack(side=tk.LEFT, padx=(3, 0))
+
         grow = ctk.CTkFrame(opt_card, fg_color="transparent")
         grow.pack(fill=tk.X, padx=12, pady=(0, 8))
-        ctk.CTkLabel(grow, text="Nghỉ chuyển (s):", font=ctk.CTkFont(size=11), text_color=C_TEXT).pack(side=tk.LEFT)
+        ctk.CTkLabel(grow, text="Nghỉ sau slide (s):", font=ctk.CTkFont(size=11), text_color=C_TEXT).pack(side=tk.LEFT)
         ctk.CTkEntry(grow, textvariable=self.gap_var, width=48, height=26, fg_color=C_CARD, border_color=C_BORDER, text_color=C_TEXT).pack(side=tk.LEFT, padx=(4, 12))
         ctk.CTkLabel(grow, text="Slide trống (s):", font=ctk.CTkFont(size=11), text_color=C_TEXT).pack(side=tk.LEFT)
         ctk.CTkEntry(grow, textvariable=self.duration_var, width=46, height=26, fg_color=C_CARD, border_color=C_BORDER, text_color=C_TEXT).pack(side=tk.LEFT, padx=(4, 0))
 
+        self._gold_switch(opt_card, "Đọc từ tiếng Anh tự nhiên kiểu người Việt", self.english_phonetics_var).pack(anchor="w", padx=12, pady=(0, 4))
         self._gold_switch(opt_card, "Hộp nền tối dưới chữ chạy", self.caption_bg_var).pack(anchor="w", padx=12, pady=(0, 4))
         self._gold_switch(opt_card, "Xuất thêm file phụ đề rời (.srt)", self.srt_var).pack(anchor="w", padx=12, pady=(0, 4))
         self._gold_switch(opt_card, "Giữ hiệu ứng / video nhúng PPT", self.anim_var).pack(anchor="w", padx=12, pady=(0, 4))
@@ -1968,6 +2058,7 @@ class PPT2VideoStudioApp(ctk.CTk):
         speed = self.speed_val
         target_wpm = self._get_target_wpm()
         precision = "int8" if self.fast_cpu_var.get() else "fp32"
+        en_phon = self.english_phonetics_var.get()
 
         self._set_busy(True)
         self._set_progress(1, 2, f"Đang tạo giọng thử ({preset.name} · {speed:.2f}x)...")
@@ -1985,6 +2076,7 @@ class PPT2VideoStudioApp(ctk.CTk):
                     target_wpm=target_wpm,
                     engine=preset.engine,
                     vieneu_precision=precision,
+                    english_phonetics=en_phon,
                 )
                 self._set_progress(2, 2, f"Đang phát: {label}")
                 self._log(f"Phát nghe thử: {label} (bấm Dừng hoặc kéo thanh tua ở giữa màn hình).")
@@ -2049,13 +2141,19 @@ class PPT2VideoStudioApp(ctk.CTk):
         except ValueError:
             default_dur = 3.0
         try:
-            slide_gap = float(self.gap_var.get().strip() or "0.3")
+            slide_gap = float(self.gap_var.get().strip() or "1.2")
         except ValueError:
-            slide_gap = 0.3
+            slide_gap = 1.2
 
         aspect, resolution = ASPECT_PRESETS.get(self.aspect_var.get(), ("16:9", 1080))
         caption_style = CAPTION_PRESETS.get(self.caption_var.get(), "tooncraft_pop")
+        caption_lang = CAPTION_LANG_PRESETS.get(self.caption_lang_var.get(), "en_pl")
         caption_hi = CAPTION_COLORS.get(self.caption_color_var.get(), "#FACC15")
+        transition_key = TRANSITION_PRESETS.get(self.transition_var.get(), "fade")
+        try:
+            transition_dur = max(0.0, min(3.0, float(self.transition_dur_var.get().strip() or "1.2")))
+        except ValueError:
+            transition_dur = 1.2
         logo_pos = LOGO_POS_PRESETS.get(self.logo_pos_var.get(), "tr")
         preset = self._selected_voice()
 
@@ -2065,6 +2163,7 @@ class PPT2VideoStudioApp(ctk.CTk):
             target_wpm=self._get_target_wpm(),
             engine=preset.engine,
             vieneu_precision="int8" if self.fast_cpu_var.get() else "fp32",
+            english_phonetics=self.english_phonetics_var.get(),
             aspect=aspect,
             video_resolution=resolution,
             slide_gap=slide_gap,
@@ -2072,8 +2171,11 @@ class PPT2VideoStudioApp(ctk.CTk):
             keep_temp=not self.auto_clean_var.get(),
             write_srt=self.srt_var.get(),
             caption_style=caption_style,
+            caption_lang=caption_lang,
             caption_hi_color=caption_hi,
             caption_bg=self.caption_bg_var.get(),
+            transition=transition_key,
+            transition_duration=transition_dur,
             bgm_path=self._opt_path(self.bgm_var),
             bgm_volume=self.bgm_vol_val,
             auto_ducking=self.ducking_var.get(),
@@ -2090,7 +2192,7 @@ class PPT2VideoStudioApp(ctk.CTk):
         self._set_busy(True)
         self._set_progress(0, 100, "Bắt đầu xuất video...")
         self._log(
-            f"Xuất video {self.aspect_var.get()} · {preset.name} · {self.speed_val:.2f}x · Chữ chạy: {caption_style}..."
+            f"Xuất video {self.aspect_var.get()} · Giọng Việt: {preset.name} · {self.speed_val:.2f}x · Chữ chạy: {caption_style} ({caption_lang.upper()})..."
         )
 
         def _worker() -> None:
