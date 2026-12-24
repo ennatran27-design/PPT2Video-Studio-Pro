@@ -378,6 +378,53 @@ class PPT2VideoStudioApp(ctk.CTk):
         except Exception:
             pass
 
+    def _make_drag_only_slider(self, slider: ctk.CTkSlider) -> None:
+        """Require grabbing and dragging the round knob with the mouse (ignores stray clicks on the bar)."""
+        try:
+            canvas = getattr(slider, "_canvas", None)
+            orig_clicked = getattr(slider, "_clicked", None)
+            if canvas is None or orig_clicked is None:
+                return
+            armed = [False]
+            moved = [False]
+            start_x = [0]
+
+            def _on_press(event: tk.Event) -> str:
+                w = max(1, canvas.winfo_width())
+                lo = float(slider.cget("from_"))
+                hi = float(slider.cget("to"))
+                cur = float(slider.get())
+                frac = (cur - lo) / max(1e-9, hi - lo)
+                knob_x = frac * w
+                if abs(event.x - knob_x) <= 24:
+                    armed[0] = True
+                    moved[0] = False
+                    start_x[0] = event.x
+                else:
+                    armed[0] = False
+                    moved[0] = False
+                return "break"
+
+            def _on_drag(event: tk.Event) -> str:
+                if not armed[0]:
+                    return "break"
+                if not moved[0] and abs(event.x - start_x[0]) >= 2:
+                    moved[0] = True
+                if moved[0]:
+                    orig_clicked(event)
+                return "break"
+
+            def _on_release(_event: tk.Event) -> str:
+                armed[0] = False
+                moved[0] = False
+                return "break"
+
+            canvas.bind("<Button-1>", _on_press)
+            canvas.bind("<B1-Motion>", _on_drag)
+            canvas.bind("<ButtonRelease-1>", _on_release)
+        except Exception:
+            pass
+
     # ------------------------------------------------------------------ UI Build
 
     def _build_layout(self) -> None:
@@ -873,6 +920,7 @@ class PPT2VideoStudioApp(ctk.CTk):
         )
         self.speed_slider.set(0.95)
         self.speed_slider.pack(fill=tk.X, padx=12, pady=(2, 8))
+        self._make_drag_only_slider(self.speed_slider)
 
         ctk.CTkLabel(
             speed_card,
@@ -1053,6 +1101,7 @@ class PPT2VideoStudioApp(ctk.CTk):
         )
         self.bgm_slider.set(0.16)
         self.bgm_slider.pack(fill=tk.X, padx=12, pady=(0, 6))
+        self._make_drag_only_slider(self.bgm_slider)
 
         self._gold_switch(post_card, "Auto-Ducking (tự hạ nhạc khi thuyết trình)", self.ducking_var).pack(anchor="w", padx=12, pady=(0, 4))
         self._gold_switch(post_card, "Chuẩn hóa âm lượng Loudnorm (-14 LUFS)", self.loudnorm_var).pack(anchor="w", padx=12, pady=(0, 8))

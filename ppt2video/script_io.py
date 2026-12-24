@@ -49,9 +49,8 @@ def clean_narration_for_tts(text: str) -> str:
     s = re.sub(r"…|\.{2,}", ".", s)
     # Replace semicolons (';' -> ',') so TTS never says 'chấm phẩy'
     s = s.replace(";", ",")
-    # Replace colon between numbers (e.g. ISO 9001:2015) with space, other colons with comma
-    s = re.sub(r"(?<=\d):(?=\d)", " ", s)
-    s = s.replace(":", ",")
+    # Preserve colons between digits (e.g. 16:00, ISO 9001:2015) for subtitles & time parsing; replace other colons with comma
+    s = re.sub(r"(?<!\d):|:(?!\d)", ",", s)
     # Remove periods after common abbreviations (Ltd., Tp., Mr., ...)
     s = re.sub(r"\b(Ltd|Inc|Corp|Co|Mr|Mrs|Ms|Dr|Tp|TS|ThS)\.", r"\1", s, flags=re.IGNORECASE)
     # Remove stray spaces before punctuation (prevents TTS from reading 'chấm' / 'phẩy')

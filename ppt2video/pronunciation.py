@@ -16,9 +16,9 @@ import re
 # 1. Multi-word phrases & brand names (matched longest-first)
 # ---------------------------------------------------------------------------
 _PHRASE_MAP: list[tuple[str, str]] = [
-    ("The Rawlplug Company Ltd", "dơ râu pờ lớt căm pơ ni li mít tịt"),
-    ("The Rawlplug Company", "dơ râu pờ lớt căm pơ ni"),
-    ("Rawlplug Group", "râu pờ lớt gờ rúp"),
+    ("The Rawlplug Company Ltd", "dơ rô pờ lớt căm pơ ni li mít tịt"),
+    ("The Rawlplug Company", "dơ rô pờ lớt căm pơ ni"),
+    ("Rawlplug Group", "rô pờ lớt gờ rúp"),
     ("Rawlings Brothers", "rô linh bờ ra dơ"),
     ("Szymon Siniakiewicz", "si môn si ni a kê vích"),
     ("HR Asia Award", "hát rờ ây giơ ơ uốt"),
@@ -50,7 +50,7 @@ _PHRASE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 # ---------------------------------------------------------------------------
 _WORD_MAP: dict[str, str] = {
     # Rawlplug presentation brands, names & technical acronyms (natural Vietnamese MC style)
-    "rawlplug": "râu pờ lớt",
+    "rawlplug": "rô pờ lớt",
     "rawlings": "rô linh",
     "brothers": "bờ ra dơ",
     "glasgow": "gờ lát gâu",
@@ -415,6 +415,74 @@ def _convert_token(tok: str) -> str:
             return f"{lead}{conv_base}{trail}"
 
     return tok
+
+
+def _format_vi_clock(match: re.Match[str]) -> str:
+    h = int(match.group(1))
+    m = int(match.group(2))
+    if m == 0:
+        return f"{h} giờ"
+    if m < 10:
+        return f"{h} giờ {m} phút"
+    return f"{h} giờ {m}"
+
+
+def _format_vi_dmy(match: re.Match[str]) -> str:
+    d = int(match.group(1))
+    mo = int(match.group(2))
+    y = match.group(3)
+    return f"ngày {d} tháng {mo} năm {y}"
+
+
+def _format_vi_my(match: re.Match[str]) -> str:
+    mo = int(match.group(1))
+    y = match.group(2)
+    return f"tháng {mo} năm {y}"
+
+
+def normalize_vietnamese_datetime_for_tts(text: str) -> str:
+    """
+    Normalize Vietnamese clock times, months, and dates for natural TTS speech
+    (without altering subtitle display text):
+    - '16:00', '14:00', '08:00', '16h00' -> '16 giờ', '14 giờ', '8 giờ' (drops 'không không')
+    - '16:30', '08:05' -> '16 giờ 30', '8 giờ 5 phút'
+    - 'tháng 06', 'ngày 09', 'mùng 05' -> 'tháng 6', 'ngày 9', 'mùng 5'
+    - '09/06/2026' -> 'ngày 9 tháng 6 năm 2026'
+    - Remaining numeric colons (e.g. 'ISO 9001:2015') -> 'ISO 9001 2015'
+    """
+    if not text or not text.strip():
+        return text
+
+    s = text
+    # 1. Clock times: 16:00, 14:00, 08:00, 16h00, 16:30, 08h15 (also absorbs trailing 'giờ' to avoid '16 giờ giờ')
+    s = re.sub(
+        r"(?<!\d)([01]?\d|2[0-3])\s*(?::|[hH])\s*([0-5]\d)(?:\s*giờ)?(?!\d)",
+        _format_vi_clock,
+        s,
+        flags=re.IGNORECASE,
+    )
+    # 2. Full dates DD/MM/YYYY or DD-MM-YYYY (e.g. 09/06/2026)
+    s = re.sub(
+        r"(?<!\d)(0?[1-9]|[12]\d|3[01])\s*[/\-]\s*(0?[1-9]|1[0-2])\s*[/\-]\s*(\d{4})(?!\d)",
+        _format_vi_dmy,
+        s,
+    )
+    # 3. Month/Year MM/YYYY (e.g. 06/2026)
+    s = re.sub(
+        r"(?<!\d)(0?[1-9]|1[0-2])\s*/\s*(\d{4})(?!\d)",
+        _format_vi_my,
+        s,
+    )
+    # 4. Leading zeros after Vietnamese time/date/ordinal nouns: 'tháng 06' -> 'tháng 6', 'ngày 09' -> 'ngày 9'
+    s = re.sub(
+        r"\b(tháng|ngày|mùng|mồng|lúc|quý|khu|số|slide|trang|chương|phần|bước|tầng)\s+0([1-9])\b",
+        r"\1 \2",
+        s,
+        flags=re.IGNORECASE,
+    )
+    # 5. Any remaining numeric colons (e.g. ISO 9001:2015) -> space so TTS never reads 'hai chấm'
+    s = re.sub(r"(?<=\d):(?=\d)", " ", s)
+    return s
 
 
 def phoneticize_english_for_vieneu(text: str) -> str:

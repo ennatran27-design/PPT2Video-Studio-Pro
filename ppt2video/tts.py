@@ -13,7 +13,10 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-from .pronunciation import phoneticize_english_for_vieneu
+from .pronunciation import (
+    normalize_vietnamese_datetime_for_tts,
+    phoneticize_english_for_vieneu,
+)
 from .script_io import clean_narration_for_tts
 from .voices import DEFAULT_VOICE, EngineType, resolve_voice
 
@@ -664,6 +667,13 @@ async def synthesize_edge_with_subs(
     return out, cues
 
 
+def _prepare_spoken_vieneu(text: str, english_phonetics: bool) -> str:
+    spoken = normalize_vietnamese_datetime_for_tts(text)
+    if english_phonetics:
+        spoken = phoneticize_english_for_vieneu(spoken)
+    return spoken
+
+
 def synthesize_vieneu(
     text: str,
     output_path: str | Path,
@@ -680,7 +690,7 @@ def synthesize_vieneu(
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     tts = _get_vieneu(mode=vieneu_mode, precision=vieneu_precision)
-    spoken = phoneticize_english_for_vieneu(text) if english_phonetics else text
+    spoken = _prepare_spoken_vieneu(text, english_phonetics)
     audio = tts.infer(spoken, voice=voice)
     tts.save(audio, str(out))
     if target_wpm > 0:
@@ -724,11 +734,7 @@ def synthesize_vieneu_with_subs(
                 if not clause_txt.strip():
                     continue
                 tmp_wav = td_path / f"c_{idx:03d}.wav"
-                spoken_clause = (
-                    phoneticize_english_for_vieneu(clause_txt)
-                    if english_phonetics
-                    else clause_txt
-                )
+                spoken_clause = _prepare_spoken_vieneu(clause_txt, english_phonetics)
                 audio = tts.infer(spoken_clause, voice=voice)
                 tts.save(audio, str(tmp_wav))
                 nch, sw, sr, trimmed_pcm, trimmed_dur, aligned_words = _trim_and_align_clause(
@@ -831,8 +837,9 @@ def text_to_speech(
             english_phonetics=english_phonetics,
         )
     edge_rate = "+0%" if target_wpm > 0 else speed_to_edge_rate(speed=speed, rate=rate)
+    spoken_edge = normalize_vietnamese_datetime_for_tts(cleaned)
     out = asyncio.run(
-        synthesize_edge(cleaned, output_path, voice=voice_id, rate=edge_rate)
+        synthesize_edge(spoken_edge, output_path, voice=voice_id, rate=edge_rate)
     )
     if target_wpm > 0:
         _apply_target_wpm(out, cleaned, target_wpm)
@@ -868,8 +875,9 @@ def text_to_speech_with_subs(
         )
 
     edge_rate = "+0%" if target_wpm > 0 else speed_to_edge_rate(speed=speed, rate=rate)
+    spoken_edge = normalize_vietnamese_datetime_for_tts(cleaned)
     out, cues = asyncio.run(
-        synthesize_edge_with_subs(cleaned, output_path, voice=voice_id, rate=edge_rate)
+        synthesize_edge_with_subs(spoken_edge, output_path, voice=voice_id, rate=edge_rate)
     )
     if target_wpm > 0:
         from .video import audio_duration
