@@ -444,8 +444,8 @@ def normalize_vietnamese_datetime_for_tts(text: str) -> str:
     """
     Normalize Vietnamese clock times, months, and dates for natural TTS speech
     (without altering subtitle display text):
-    - '16:00', '14:00', '08:00', '16h00' -> '16 giờ', '14 giờ', '8 giờ' (drops 'không không')
-    - '16:30', '08:05' -> '16 giờ 30', '8 giờ 5 phút'
+    - '18 giờ 00', '16:00', '14:00', '08:00', '16h00' -> '18 giờ', '16 giờ', '14 giờ', '8 giờ' (drops 'không không')
+    - '18 giờ 30', '16:30', '08:05' -> '18 giờ 30', '16 giờ 30', '8 giờ 5 phút'
     - 'tháng 06', 'ngày 09', 'mùng 05' -> 'tháng 6', 'ngày 9', 'mùng 5'
     - '09/06/2026' -> 'ngày 9 tháng 6 năm 2026'
     - Remaining numeric colons (e.g. 'ISO 9001:2015') -> 'ISO 9001 2015'
@@ -454,9 +454,23 @@ def normalize_vietnamese_datetime_for_tts(text: str) -> str:
         return text
 
     s = text
-    # 1. Clock times: 16:00, 14:00, 08:00, 16h00, 16:30, 08h15 (also absorbs trailing 'giờ' to avoid '16 giờ giờ')
+    # 1a. Spoken Vietnamese clock times: '18 giờ 00', '16 giờ 00 phút', '08 giờ 30', '18 giờ 05'
     s = re.sub(
-        r"(?<!\d)([01]?\d|2[0-3])\s*(?::|[hH])\s*([0-5]\d)(?:\s*giờ)?(?!\d)",
+        r"(?<!\d)([01]?\d|2[0-3])\s*giờ\s*([0-5]\d)(?:\s*phút)?(?!\d)",
+        _format_vi_clock,
+        s,
+        flags=re.IGNORECASE,
+    )
+    # 1b. Leading zero before 'giờ': '08 giờ' -> '8 giờ'
+    s = re.sub(
+        r"(?<!\d)0([0-9])\s*giờ\b",
+        r"\1 giờ",
+        s,
+        flags=re.IGNORECASE,
+    )
+    # 1c. Clock times with ':' / 'h' / 'g': 16:00, 14:00, 08:00, 16h00, 18g00, 16:30, 08h15
+    s = re.sub(
+        r"(?<!\d)([01]?\d|2[0-3])\s*(?::|[hHgG])\s*([0-5]\d)(?:\s*giờ)?(?!\d)",
         _format_vi_clock,
         s,
         flags=re.IGNORECASE,

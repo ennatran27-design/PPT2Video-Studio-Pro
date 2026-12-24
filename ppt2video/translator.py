@@ -17,7 +17,7 @@ from typing import Sequence
 _CACHE_LOCK = threading.Lock()
 _MEM_CACHE: dict[str, str] = {}
 _CACHE_LOADED = False
-_CACHE_PATH = Path(tempfile.gettempdir()) / "ppt2video_translate_cache_v2.json"
+_CACHE_PATH = Path(tempfile.gettempdir()) / "ppt2video_translate_cache_v3.json"
 
 # Canonical brand / technical terms preserved with exact casing after translation
 _CANONICAL_TERMS: list[tuple[re.Pattern[str], str]] = [
@@ -113,10 +113,30 @@ def _match_case(src: str, repl: str) -> str:
     return repl
 
 
+def _ampm_to_24h(match: re.Match[str]) -> str:
+    hour = int(match.group(1))
+    minute = int(match.group(2)) if match.group(2) is not None else 0
+    meridiem = match.group(3).replace(".", "").replace(" ", "").lower()
+    if meridiem == "pm":
+        if hour < 12:
+            hour += 12
+    else:  # am
+        if hour == 12:
+            hour = 0
+    return f"{hour:02d}:{minute:02d}"
+
+
 def _post_clean_translation(text: str, target_lang: str = "") -> str:
     s = " ".join((text or "").replace("\r", " ").replace("\n", " ").split())
     for pat, repl in _CANONICAL_TERMS:
         s = pat.sub(repl, s)
+    # Convert 12-hour AM/PM outputs (e.g. '6:00 p.m. to 6:30 p.m.') to clean 24-hour '18:00 to 18:30'
+    s = re.sub(
+        r"(?<!\d)(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(a\.?\s*m\.?|p\.?\s*m\.?)(?![A-Za-z0-9])",
+        _ampm_to_24h,
+        s,
+        flags=re.IGNORECASE,
+    )
     tl = (target_lang or "").strip().lower()
     if tl == "en":
         # Corporate slogan & business context: "niềm tin" -> "Trust" (never religious "Faith")
