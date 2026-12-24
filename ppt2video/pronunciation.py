@@ -461,17 +461,19 @@ def normalize_vietnamese_datetime_for_tts(text: str) -> str:
         s,
         flags=re.IGNORECASE,
     )
-    # 2. Full dates DD/MM/YYYY or DD-MM-YYYY (e.g. 09/06/2026)
+    # 2. Full dates DD/MM/YYYY or DD-MM-YYYY (e.g. 'ngày 09/06/2026' or '09/06/2026')
     s = re.sub(
-        r"(?<!\d)(0?[1-9]|[12]\d|3[01])\s*[/\-]\s*(0?[1-9]|1[0-2])\s*[/\-]\s*(\d{4})(?!\d)",
+        r"(?:ngày\s+)?(?<!\d)(0?[1-9]|[12]\d|3[01])\s*[/\-]\s*(0?[1-9]|1[0-2])\s*[/\-]\s*(\d{4})(?!\d)",
         _format_vi_dmy,
         s,
+        flags=re.IGNORECASE,
     )
-    # 3. Month/Year MM/YYYY (e.g. 06/2026)
+    # 3. Month/Year MM/YYYY (e.g. 'tháng 06/2026' or '06/2026')
     s = re.sub(
-        r"(?<!\d)(0?[1-9]|1[0-2])\s*/\s*(\d{4})(?!\d)",
+        r"(?:tháng\s+)?(?<!\d)(0?[1-9]|1[0-2])\s*/\s*(\d{4})(?!\d)",
         _format_vi_my,
         s,
+        flags=re.IGNORECASE,
     )
     # 4. Leading zeros after Vietnamese time/date/ordinal nouns: 'tháng 06' -> 'tháng 6', 'ngày 09' -> 'ngày 9'
     s = re.sub(
